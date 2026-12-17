@@ -1,4 +1,4 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use itertools::Itertools;
 use rspack_intern::Atom;
@@ -151,10 +151,12 @@ impl ExportInfoData {
         UsageState::OnlyPropertiesUsed => "only properties used".into(),
       };
     } else if let Some(used_in_runtime) = self.used_in_runtime() {
-      let mut map = HashMap::default();
+      // Keyed by `UsageState` in its declaration order so the description does
+      // not depend on hash map iteration order.
+      let mut map = BTreeMap::new();
 
       for (runtime, used) in used_in_runtime.iter() {
-        let list = map.entry(*used).or_insert(vec![]);
+        let list: &mut Vec<_> = map.entry(*used).or_default();
         list.push(runtime_names.name(*runtime));
       }
       // Runtime ids are handed out in interning order, which differs between

@@ -4,7 +4,7 @@ use std::{
   hash::Hash,
   sync::{
     Arc, PoisonError, RwLock,
-    atomic::{AtomicU32, Ordering as AtomicOrdering},
+    atomic::{AtomicU32, AtomicUsize, Ordering as AtomicOrdering},
   },
 };
 
@@ -181,9 +181,9 @@ enum RuntimeNamePhase {
 /// * **Collection**: [`RuntimeNames::begin_collection`] points it at a
 ///   [`RuntimeNameInterner`], which interns names concurrently while the module
 ///   graph and the chunk graph are built.
-/// * **Consumption**: [`RuntimeNames::freeze`] replaces the interner with a
-///   [`FrozenRuntimeNameInterner`] snapshot, so reads during codegen, hashing and
-///   rendering are lock-free.
+/// * **Consumption**: finishing the last active collection replaces the
+///   interner with a [`FrozenRuntimeNameInterner`] snapshot, so reads during
+///   codegen, hashing and rendering are lock-free.
 ///
 /// The switch goes through an atomic pointer, so a rebuild can unfreeze the
 /// snapshot back into the concurrent interner while specs of the previous build
@@ -197,6 +197,10 @@ enum RuntimeNamePhase {
 pub struct RuntimeNames {
   phase: ArcSwap<RuntimeNamePhase>,
   phase_lock: RwLock<()>,
+  /// Number of compilations currently collecting names. The snapshot is only
+  /// published after the last of them finishes, so a child compilation cannot
+  /// freeze the names its parent is still collecting.
+  collectors: AtomicUsize,
 }
 
 impl Default for RuntimeNames {
@@ -204,7 +208,33 @@ impl Default for RuntimeNames {
     Self {
       phase: ArcSwap::from_pointee(RuntimeNamePhase::Collecting(RuntimeNameInterner::default())),
       phase_lock: RwLock::new(()),
+      collectors: AtomicUsize::new(0),
     }
+  }
+}
+
+/// Keeps a [`RuntimeNames`] in the collection phase until it is finished or
+/// dropped.
+#[derive(Debug)]
+pub struct RuntimeNamesCollection {
+  runtime_names: Arc<RuntimeNames>,
+  finished: bool,
+}
+
+impl RuntimeNamesCollection {
+  /// Ends this collection phase, publishing the frozen snapshot once no other
+  /// compilation is still collecting names.
+  pub fn finish(&mut self) {
+    if std::mem::replace(&mut self.finished, true) {
+      return;
+    }
+    self.runtime_names.end_collection();
+  }
+}
+
+impl Drop for RuntimeNamesCollection {
+  fn drop(&mut self) {
+    self.finish();
   }
 }
 
@@ -281,27 +311,42 @@ impl RuntimeNames {
     }
   }
 
-  /// Starts a new collection phase for the build that is starting.
-  pub fn begin_collection(&self) {
-    let _guard = self
-      .phase_lock
-      .write()
-      .unwrap_or_else(PoisonError::into_inner);
-    self.phase.rcu(|phase| match &**phase {
-      RuntimeNamePhase::Collecting(_) => phase.clone(),
-      RuntimeNamePhase::Frozen(frozen) => Arc::new(RuntimeNamePhase::Collecting(
-        RuntimeNameInterner::unfreeze(frozen),
-      )),
-    });
+  /// Starts collecting names for a compilation.
+  ///
+  /// The returned guard must be finished (or dropped) when the compilation is
+  /// done interning names. The frozen snapshot is published only after every
+  /// compilation sharing these names has finished collecting.
+  pub fn begin_collection(self: Arc<Self>) -> RuntimeNamesCollection {
+    {
+      let _guard = self
+        .phase_lock
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+      if self.collectors.fetch_add(1, AtomicOrdering::Relaxed) == 0 {
+        self.phase.rcu(|phase| match &**phase {
+          RuntimeNamePhase::Collecting(_) => phase.clone(),
+          RuntimeNamePhase::Frozen(frozen) => Arc::new(RuntimeNamePhase::Collecting(
+            RuntimeNameInterner::unfreeze(frozen),
+          )),
+        });
+      }
+    }
+    RuntimeNamesCollection {
+      runtime_names: self,
+      finished: false,
+    }
   }
 
-  /// Ends the collection phase and publishes the snapshot the consumption
-  /// phase reads from.
-  pub fn freeze(&self) {
+  /// Ends one collection phase and publishes the snapshot the consumption
+  /// phase reads from once no collection is active anymore.
+  fn end_collection(&self) {
     let _guard = self
       .phase_lock
       .write()
       .unwrap_or_else(PoisonError::into_inner);
+    if self.collectors.fetch_sub(1, AtomicOrdering::Relaxed) != 1 {
+      return;
+    }
     self.phase.rcu(|phase| match &**phase {
       RuntimeNamePhase::Frozen(_) => phase.clone(),
       RuntimeNamePhase::Collecting(interner) => {
@@ -341,18 +386,32 @@ impl RuntimeNames {
     let named = self.named_ids(bits);
     match named.len() {
       0 => RuntimeKey::default(),
-      1 => named[0].0.clone(),
+      1 => {
+        let mut key = SmolStrBuilder::new();
+        push_display_name(&mut key, &named[0].0);
+        key.finish()
+      }
       _ => {
         let mut key = SmolStrBuilder::new();
         for (index, (name, _)) in named.iter().enumerate() {
           if index > 0 {
             key.push('_');
           }
-          key.push_str(name.as_str());
+          push_display_name(&mut key, name);
         }
         key.finish()
       }
     }
+  }
+}
+
+/// Appends the display form of one runtime name to `key`: an empty name is
+/// encoded as `\0` so `{""}` cannot collide with the empty runtime set.
+fn push_display_name(key: &mut SmolStrBuilder, name: &str) {
+  if name.is_empty() {
+    key.push_str("\\0");
+  } else {
+    key.push_str(name);
   }
 }
 
@@ -424,10 +483,14 @@ impl std::cmp::Eq for RuntimeSpec {}
 
 impl RspackHash for RuntimeSpec {
   fn hash(&self, state: &mut RspackHasher) {
-    // Hash the unambiguous encoding so hashes stay stable across processes and
-    // `{a, b}` does not collide with `{a_b}`. For names without `_` or `\` it is
-    // the same input as `as_str`.
-    RspackHash::hash(self.identity_key().as_str(), state);
+    // Keep the `RuntimeSpec{key:…}` framing the derived implementation used, so
+    // a runtime condition set and a boolean condition cannot hash the same
+    // input (e.g. `{"true"}` vs `true`). The escaped identity key keeps the hash
+    // unambiguous for names with `_` or `\`, while ordinary names hash exactly
+    // like they did before (`RuntimeSpec{key:<name>}`).
+    state.write(b"RuntimeSpec{key:");
+    state.write(self.identity_key().as_str().as_bytes());
+    state.write(b"}");
   }
 }
 
@@ -486,10 +549,36 @@ impl RuntimeSpec {
     let mut bits = TinyBitSet::default();
     let mut runtime_names = None;
     for runtime in runtimes {
-      if runtime_names.is_none() {
-        runtime_names = runtime.runtime_names.clone();
+      if runtime.bits.is_empty() {
+        continue;
       }
-      bits = bits.union(&runtime.bits);
+      match &runtime_names {
+        None => {
+          runtime_names = runtime.runtime_names.clone();
+          bits.union_assign(&runtime.bits);
+        }
+        Some(target)
+          if runtime
+            .runtime_names
+            .as_ref()
+            .is_some_and(|other| Arc::ptr_eq(target, other)) =>
+        {
+          bits.union_assign(&runtime.bits);
+        }
+        Some(target) => {
+          // The spec was interned by another compiler with its own name table:
+          // re-intern its names into the target table instead of merging bit
+          // positions that mean different names.
+          let Some(other) = runtime.runtime_names.as_deref() else {
+            continue;
+          };
+          for id in runtime.ids() {
+            let name = other.name(id);
+            let target_id = target.intern(name.as_str());
+            bits.insert(target_id.index());
+          }
+        }
+      }
     }
     Self::from_optional_names(runtime_names, bits)
   }
@@ -589,7 +678,7 @@ impl RuntimeSpec {
       self.runtime_names = other.runtime_names.clone();
     }
     let len = self.bits.len();
-    self.bits = self.bits.union(&other.bits);
+    self.bits.union_assign(&other.bits);
     if self.bits.len() != len {
       self.key = OnceCell::new();
     }
@@ -664,6 +753,12 @@ impl RuntimeSpec {
     for (index, name) in self.iter().enumerate() {
       if index > 0 {
         key.push('_');
+      }
+      if name.is_empty() {
+        // An empty name needs its own encoding so `{""}` does not collide with
+        // the empty runtime set, whose key is the empty string.
+        key.push_str("\\0");
+        continue;
       }
       for c in name.chars() {
         if c == '_' || c == '\\' {

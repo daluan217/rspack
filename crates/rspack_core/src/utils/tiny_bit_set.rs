@@ -35,10 +35,9 @@ impl rspack_allocative::Allocative for TinyBitSet {
   fn visit<'a, 'b: 'a>(&self, visitor: &'a mut rspack_allocative::Visitor<'b>) {
     let mut visitor = visitor.enter_self_sized::<Self>();
     if let Self::Heap(set) = self {
-      visitor.visit_simple(
-        rspack_allocative::Key::new("heap"),
-        set.as_slice().len() * std::mem::size_of::<fixedbitset::Block>(),
-      );
+      // Visit the bitset through its `Allocative` adapter so its buffer is
+      // recorded as a separate heap allocation instead of inline bytes.
+      visitor.visit_field(rspack_allocative::Key::new("heap"), set);
     }
     visitor.exit();
   }
@@ -48,6 +47,11 @@ impl TinyBitSet {
   pub fn insert(&mut self, index: usize) {
     match self {
       Self::Tiny(bits) if index < TINY_BITS => *bits |= 1u64 << index,
+      Self::Tiny(bits) if *bits == 0 && u32::try_from(index).is_ok() => {
+        // A single bit at index `>= 64` lives inline in `Single`, so skip
+        // building and discarding a heap bitset for it.
+        *self = Self::Single(index as u32);
+      }
       Self::Tiny(bits) => {
         let mut set = FixedBitSet::with_capacity(index + 1);
         let mut rest = *bits;
@@ -111,14 +115,64 @@ impl TinyBitSet {
   }
 
   pub fn union(&self, other: &Self) -> Self {
-    match (self, other) {
-      (Self::Tiny(a), Self::Tiny(b)) => Self::Tiny(a | b),
-      (Self::Tiny(tiny), Self::Heap(set)) | (Self::Heap(set), Self::Tiny(tiny)) => {
+    let mut result = self.clone();
+    result.union_assign(other);
+    result
+  }
+
+  /// Adds every bit of `other` to `self` in place.
+  ///
+  /// Unlike `union`, this does not clone a heap bitset of `self`, so repeated
+  /// unions into the same set stay linear.
+  pub fn union_assign(&mut self, other: &Self) {
+    match self {
+      Self::Heap(set) => {
+        match other {
+          Self::Tiny(bits) => Self::insert_tiny(set, *bits),
+          Self::Single(single) => Self::insert_bit(set, *single as usize),
+          Self::Heap(other_set) => {
+            if other_set.len() > set.len() {
+              set.grow(other_set.len());
+            }
+            set.union_with(other_set);
+          }
+        }
+        return;
+      }
+      Self::Tiny(bits) => {
+        if let Self::Tiny(other_bits) = other {
+          *bits |= *other_bits;
+          return;
+        }
+      }
+      Self::Single(single) => {
+        if let Self::Single(other_single) = other {
+          if single != other_single {
+            let mut set = FixedBitSet::with_capacity((*single).max(*other_single) as usize + 1);
+            set.insert(*single as usize);
+            set.insert(*other_single as usize);
+            *self = Self::Heap(set);
+          }
+          return;
+        }
+      }
+    }
+    // `self` is `Tiny` or `Single` here and `other` is neither `Tiny` for a
+    // `Tiny` self nor `Single` for a `Single` self.
+    *self = match (&*self, other) {
+      (Self::Tiny(tiny), Self::Single(single)) if *tiny == 0 => Self::Single(*single),
+      (Self::Tiny(tiny), Self::Single(single)) => {
+        let mut set = FixedBitSet::with_capacity(*single as usize + 1);
+        set.insert(*single as usize);
+        Self::insert_tiny(&mut set, *tiny);
+        Self::Heap(set)
+      }
+      (Self::Tiny(tiny), Self::Heap(set)) => {
         let mut set = set.clone();
         Self::insert_tiny(&mut set, *tiny);
         Self::Heap(set)
       }
-      (Self::Tiny(tiny), Self::Single(single)) | (Self::Single(single), Self::Tiny(tiny)) => {
+      (Self::Single(single), Self::Tiny(tiny)) => {
         if *tiny == 0 {
           Self::Single(*single)
         } else {
@@ -128,24 +182,13 @@ impl TinyBitSet {
           Self::Heap(set)
         }
       }
-      (Self::Single(a), Self::Single(b)) if a == b => Self::Single(*a),
-      (Self::Single(a), Self::Single(b)) => {
-        let mut set = FixedBitSet::with_capacity((*a).max(*b) as usize + 1);
-        set.insert(*a as usize);
-        set.insert(*b as usize);
-        Self::Heap(set)
-      }
-      (Self::Single(single), Self::Heap(set)) | (Self::Heap(set), Self::Single(single)) => {
+      (Self::Single(single), Self::Heap(set)) => {
         let mut set = set.clone();
         Self::insert_bit(&mut set, *single as usize);
         Self::Heap(set)
       }
-      (Self::Heap(a), Self::Heap(b)) => {
-        let mut set = a.clone();
-        set.union_with(b);
-        Self::Heap(set)
-      }
-    }
+      _ => unreachable!("handled above"),
+    };
   }
 
   pub fn intersect(&self, other: &Self) -> Self {

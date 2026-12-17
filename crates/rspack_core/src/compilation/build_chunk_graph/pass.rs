@@ -30,9 +30,9 @@ impl PassExt for BuildChunkGraphPass {
     .await?;
     // Every runtime name of this build is interned by now: entries and worker
     // entries were collected while the module graph, dependency usage and chunk
-    // graph were built. Freeze the runtime names so the remaining passes read them
-    // through its lock-free snapshot.
-    compilation.runtime_names.freeze();
+    // graph were built. Finish collecting so the remaining passes read the names
+    // through the lock-free snapshot once no other compilation is collecting.
+    compilation.finish_runtime_names_collection();
     Ok(())
   }
 }

@@ -27,6 +27,7 @@ pub struct ModuleInfoHeaderPlugin {
   verbose: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn print_exports_info_to_source<F>(
   source: &mut ConcatSource,
   ident: &str,

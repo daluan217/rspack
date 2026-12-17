@@ -671,6 +671,7 @@ fn merge_referenced_exports(
   None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_active_dependencies(
   block_id: ModuleOrAsyncDependenciesBlock,
   runtime: &SharedRuntimeSpec,

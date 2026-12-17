@@ -81,7 +81,7 @@ use crate::{
   ImportVarMap, ImportedByDeferModulesArtifact, LoaderBuildDependenciesCache, ModuleFactory,
   ModuleGraph, ModuleGraphCacheArtifact, ModuleIdentifier, ModuleIdsArtifact, ModuleStaticCache,
   PathData, ProcessRuntimeRequirementsCacheArtifact, ReferencedExport, ResolverFactory,
-  RuntimeBitsMap, RuntimeGlobals, RuntimeMode, RuntimeModule, RuntimeNames,
+  RuntimeBitsMap, RuntimeGlobals, RuntimeMode, RuntimeModule, RuntimeNames, RuntimeNamesCollection,
   RuntimeProxyMetadataArtifact, RuntimeSpec, RuntimeSpecMap, RuntimeTemplate, SharedPluginDriver,
   SideEffectsOptimizeArtifact, SideEffectsStateArtifact, SourceType, StealCell, ValueCacheVersions,
   cache::{CacheFacade, CompilerCache, LoaderCache, namespace},
@@ -323,6 +323,7 @@ pub struct Compilation {
   /// handle. A new compilation inherits it from the previous one, so the ids
   /// stored in incremental artifacts keep their meaning across rebuilds.
   pub runtime_names: Arc<RuntimeNames>,
+  runtime_names_collection: Option<RuntimeNamesCollection>,
 }
 
 impl Compilation {
@@ -462,6 +463,23 @@ impl Compilation {
       is_rebuild,
       compiler_context,
       runtime_names,
+      runtime_names_collection: None,
+    }
+  }
+
+  /// Starts collecting runtime names for this compilation.
+  pub fn begin_runtime_names_collection(&mut self) {
+    self.runtime_names_collection = Some(self.runtime_names.clone().begin_collection());
+  }
+
+  /// Ends this compilation's runtime name collection.
+  ///
+  /// The frozen snapshot is only published once every compilation sharing the
+  /// names has finished collecting, so a child compilation cannot freeze the
+  /// names its parent is still collecting.
+  pub fn finish_runtime_names_collection(&mut self) {
+    if let Some(mut collection) = self.runtime_names_collection.take() {
+      collection.finish();
     }
   }
 

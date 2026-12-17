@@ -357,8 +357,9 @@ impl Compiler {
   #[instrument("Compiler:compile", target=TRACING_BENCH_TARGET,skip_all)]
   async fn compile(&mut self) -> Result<()> {
     // A new build collects runtime names again; the consumption-phase snapshot
-    // of the previous build is dropped until this one freezes it.
-    self.compilation.runtime_names.begin_collection();
+    // of the previous build is dropped until the last collector of this build
+    // finishes.
+    self.compilation.begin_runtime_names_collection();
     let resolver_cache = self.compilation.resolver_cache.as_ref();
     self
       .resolver_factory
