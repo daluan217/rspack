@@ -54,6 +54,12 @@ class Plugin {
       expect(buildInfo.parallel).toBe(true);
       expect(buildInfo.trail).toEqual(['main', 'worker']);
       expect(buildInfo.nested).toEqual({ items: ['main', 'worker'] });
+      expect(buildInfo.workerSet).toEqual(new Set(['w1', 'w2']));
+      expect(buildInfo.workerLarge).toEqual({ payload: 'w'.repeat(1024) });
+      expect(typeof buildInfo.workerLargeNumber).toBe('number');
+      expect(buildInfo.workerLargeNumber).toBe(2 ** 53);
+      expect(buildInfo.workerExactFloat).toBe(1.5777777777770001);
+      expect(buildInfo.workerLoneSurrogate).toBe('😀'.slice(0, 1));
       expect(buildInfo.buildDependencies.has('./build.txt')).toBe(true);
 
       const interleaved = [...compilation.modules].find(
