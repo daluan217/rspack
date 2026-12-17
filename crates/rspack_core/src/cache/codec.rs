@@ -9,7 +9,7 @@ use rspack_paths::{Utf8Path, Utf8PathBuf};
 
 use crate::RuntimeNames;
 
-/// Internal cacheable context for serialization
+/// Internal cacheable context for serialization and deserialization
 #[derive(Debug, Clone)]
 pub(crate) struct Context {
   portable_project_root: Option<Utf8PathBuf>,
@@ -51,16 +51,13 @@ pub(crate) fn runtime_names_of<'a>(guard: &'a ContextGuard<'_>) -> Option<&'a Ar
 /// ```
 #[derive(Debug, Clone)]
 pub struct CacheCodec {
-  context: Context,
+  portable_project_root: Option<Utf8PathBuf>,
 }
 
 impl CacheCodec {
   pub fn new(portable_project_root: Option<Utf8PathBuf>) -> Self {
     Self {
-      context: Context {
-        portable_project_root,
-        runtime_names: None,
-      },
+      portable_project_root,
     }
   }
 
@@ -68,7 +65,11 @@ impl CacheCodec {
   where
     T: for<'a> Serialize<Serializer<'a>>,
   {
-    to_bytes(data, &self.context).map_err(rspack_error::Error::from_error)
+    let context = Context {
+      portable_project_root: self.portable_project_root.clone(),
+      runtime_names: None,
+    };
+    to_bytes(data, &context).map_err(rspack_error::Error::from_error)
   }
 
   /// Decodes a cached value. `runtime_names` is the compilation's runtime
@@ -79,7 +80,7 @@ impl CacheCodec {
     T::Archived: for<'a> CheckBytes<Validator<'a>> + Deserialize<T, Deserializer>,
   {
     let context = Context {
-      portable_project_root: self.context.portable_project_root.clone(),
+      portable_project_root: self.portable_project_root.clone(),
       runtime_names: runtime_names.cloned(),
     };
     from_bytes(bytes, &context).map_err(rspack_error::Error::from_error)
