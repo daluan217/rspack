@@ -16,7 +16,7 @@ use rspack_cacheable::{
   with::{Custom, CustomConverter},
 };
 use rspack_hash::{RspackHash, RspackHasher};
-use rspack_util::fx_hash::FxDashMap;
+use rspack_util::fx_hash::{FxDashMap, FxIndexMap};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use smol_str::{SmolStr, SmolStrBuilder};
@@ -49,7 +49,7 @@ impl RuntimeNameId {
 /// Names are interned concurrently into a [`FxDashMap`], which only takes
 /// per-shard locks, while the module graph and the chunk graph are built.
 /// [`RuntimeNamePool::freeze`] turns the interner into the immutable
-/// [`FrozenRuntimeNames`] snapshot the consumption phase reads from, so a pool
+/// [`FrozenRuntimeNamePool`] snapshot the consumption phase reads from, so a pool
 /// only exists while a build is collecting names.
 pub struct RuntimeNamePool {
   /// `name -> id`. Names are never removed, so ids stay valid for the lifetime
@@ -91,27 +91,27 @@ impl RuntimeNamePool {
       .unwrap_or_default()
   }
 
-  /// Ends the collection phase: snapshots `id -> name` into a `Vec` and
-  /// `name -> id` into a hash map.
-  fn freeze(&self) -> FrozenRuntimeNames {
-    let mut names = vec![SmolStr::default(); self.names.len()];
-    let mut ids = FxHashMap::with_capacity_and_hasher(self.names.len(), Default::default());
+  /// Ends the collection phase: snapshots the names into an index map whose
+  /// position *is* the id.
+  fn freeze(&self) -> FrozenRuntimeNamePool {
+    let mut ordered = vec![SmolStr::default(); self.names.len()];
     for entry in self.names.iter() {
-      let name = entry.key();
-      let id = *entry.value();
-      if let Some(slot) = names.get_mut(id.index()) {
-        *slot = name.clone();
+      if let Some(slot) = ordered.get_mut(entry.value().index()) {
+        *slot = entry.key().clone();
       }
-      ids.insert(name.clone(), id);
     }
-    FrozenRuntimeNames { names, ids }
+    let mut names = FxIndexMap::with_capacity_and_hasher(ordered.len(), Default::default());
+    for (index, name) in ordered.into_iter().enumerate() {
+      names.insert(name, RuntimeNameId::from_index(index));
+    }
+    FrozenRuntimeNamePool { names }
   }
 
   /// Starts a new collection phase from a frozen snapshot. Ids are kept, so
   /// runtime specs of incremental artifacts stay valid across rebuilds.
-  fn thaw(frozen: &FrozenRuntimeNames) -> Self {
+  fn thaw(frozen: &FrozenRuntimeNamePool) -> Self {
     let names = FxDashMap::with_capacity_and_hasher(frozen.names.len(), Default::default());
-    for (index, name) in frozen.names.iter().enumerate() {
+    for (index, name) in frozen.names.keys().enumerate() {
       names.insert(name.clone(), RuntimeNameId::from_index(index));
     }
     Self {
@@ -122,40 +122,42 @@ impl RuntimeNamePool {
 }
 
 /// The consumption-phase view of the runtime names: an immutable snapshot that
-/// resolves ids to names through a `Vec` and names to ids through a hash map,
-/// so reads never touch a concurrent structure.
-pub struct FrozenRuntimeNames {
-  /// `id -> name`
-  names: Vec<SmolStr>,
-  /// `name -> id`
-  ids: FxHashMap<SmolStr, RuntimeNameId>,
+/// resolves ids to names by position and names to ids by lookup, so reads never
+/// touch a concurrent structure and every name is stored once.
+pub struct FrozenRuntimeNamePool {
+  /// `name -> id`, with the position inside the index map being the id.
+  names: FxIndexMap<SmolStr, RuntimeNameId>,
 }
 
-impl FrozenRuntimeNames {
+impl FrozenRuntimeNamePool {
   fn name(&self, id: RuntimeNameId) -> SmolStr {
-    self.names.get(id.index()).cloned().unwrap_or_default()
+    self
+      .names
+      .get_index(id.index())
+      .map(|(name, _)| name.clone())
+      .unwrap_or_default()
   }
 
   fn get(&self, name: &str) -> Option<RuntimeNameId> {
-    self.ids.get(name).copied()
+    self.names.get(name).copied()
   }
 
   /// A copy of this snapshot with `name` interned, used for names that show up
   /// after the collection phase (a JS API or a cache restore can add one).
   fn with_interned(&self, name: &str) -> Self {
-    let id = RuntimeNameId::from_index(self.names.len());
     let mut names = self.names.clone();
-    names.push(SmolStr::new(name));
-    let mut ids = self.ids.clone();
-    ids.insert(SmolStr::new(name), id);
-    Self { names, ids }
+    if !names.contains_key(name) {
+      let id = RuntimeNameId::from_index(names.len());
+      names.insert(SmolStr::new(name), id);
+    }
+    Self { names }
   }
 }
 
 /// What a [`RuntimeNames`] handle currently points at.
 enum RuntimeNameTables {
   Collecting(RuntimeNamePool),
-  Frozen(FrozenRuntimeNames),
+  Frozen(FrozenRuntimeNamePool),
 }
 
 /// The runtime names of one compiler, in whichever phase it currently is.
@@ -174,7 +176,7 @@ enum RuntimeNameTables {
 ///   [`RuntimeNamePool`], which interns names concurrently while the module
 ///   graph and the chunk graph are built.
 /// * **Consumption**: [`RuntimeNames::freeze`] replaces the pool with a
-///   [`FrozenRuntimeNames`] snapshot, so reads during codegen, hashing and
+///   [`FrozenRuntimeNamePool`] snapshot, so reads during codegen, hashing and
 ///   rendering are lock-free.
 ///
 /// The switch goes through an atomic pointer, so a rebuild can thaw the
@@ -202,7 +204,7 @@ impl std::fmt::Debug for RuntimeNames {
         .field(&pool.names.len())
         .finish(),
       RuntimeNameTables::Frozen(frozen) => f
-        .debug_tuple("FrozenRuntimeNames")
+        .debug_tuple("FrozenRuntimeNamePool")
         .field(&frozen.names.len())
         .finish(),
     }
