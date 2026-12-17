@@ -1,10 +1,10 @@
 use rspack_intern::Atom;
 use rustc_hash::FxHashMap as HashMap;
-use smol_str::SmolStr;
 
 use super::{ExportInfoTargetValue, ExportProvided, ExportsInfo, ExportsInfoData, UsageState};
 use crate::{
-  CanInlineUse, DependencyId, EvaluatedInlinableValue, ExportsInfoArtifact, UsedNameItem,
+  CanInlineUse, DependencyId, EvaluatedInlinableValue, ExportsInfoArtifact, RuntimeNameId,
+  UsedNameItem,
 };
 
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]
@@ -66,7 +66,7 @@ pub struct ExportInfoData {
   global_used: Option<UsageState>,
   // Boxed for the same reason as the target map: the inline map costs ~40
   // bytes and is only populated for exports that were used at runtime.
-  used_in_runtime: Option<Box<HashMap<SmolStr, UsageState>>>,
+  used_in_runtime: Option<Box<HashMap<RuntimeNameId, UsageState>>>,
   ns_access: bool,
 }
 
@@ -250,11 +250,11 @@ impl ExportInfoData {
     self.global_used
   }
 
-  pub fn used_in_runtime(&self) -> Option<&HashMap<SmolStr, UsageState>> {
+  pub fn used_in_runtime(&self) -> Option<&HashMap<RuntimeNameId, UsageState>> {
     self.used_in_runtime.as_deref()
   }
 
-  pub fn used_in_runtime_mut(&mut self) -> &mut HashMap<SmolStr, UsageState> {
+  pub fn used_in_runtime_mut(&mut self) -> &mut HashMap<RuntimeNameId, UsageState> {
     self
       .used_in_runtime
       .get_or_insert_with(|| Box::new(HashMap::default()))
@@ -316,7 +316,7 @@ impl ExportInfoData {
     self.global_used = value;
   }
 
-  pub fn set_used_in_runtime(&mut self, value: Option<HashMap<SmolStr, UsageState>>) {
+  pub fn set_used_in_runtime(&mut self, value: Option<HashMap<RuntimeNameId, UsageState>>) {
     self.used_in_runtime = value.map(Box::new);
   }
 

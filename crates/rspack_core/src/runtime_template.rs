@@ -15,15 +15,15 @@ use rspack_intern::Atom;
 use rspack_util::{fx_hash::FxIndexSet, json_stringify, placeholder::PlaceholderFinder};
 use rustc_hash::{FxHashMap, FxHashSet as HashSet};
 use serde_json::{Value, json};
-use smol_str::SmolStr;
 
 use crate::{
   AsyncDependenciesBlockIdentifier, ChunkGraph, Compilation, CompilerOptions, DependenciesBlock,
   DependencyId, DependencyType, Environment, ExportsArgument, ExportsInfoArtifact, ExportsType,
   FakeNamespaceObjectMode, ImportPhase, InitFragment, InitFragmentExt, InitFragmentKey,
   InitFragmentStage, Module, ModuleArgument, ModuleGraph, ModuleGraphCacheArtifact, ModuleId,
-  ModuleIdentifier, NormalInitFragment, PathInfo, RuntimeCondition, RuntimeGlobals, RuntimeSpec,
-  UsedName, compile_boolean_matcher_from_lists, contextify, property_access, render_comment,
+  ModuleIdentifier, NormalInitFragment, PathInfo, RuntimeCondition, RuntimeGlobals,
+  RuntimeNameId, RuntimeNamePool, RuntimeSpec, UsedName, compile_boolean_matcher_from_lists,
+  contextify, property_access, render_comment,
   runtime_globals::{
     RuntimeVariable, rspack_export_runtime_variable_name, rspack_runtime_variable_name,
     runtime_globals_to_string, runtime_variable_name,
@@ -762,12 +762,12 @@ fn subtract_runtime(a: Option<&RuntimeSpec>, b: Option<&RuntimeSpec>) -> Option<
 /// deterministic regardless of `_deterministic_order`.
 pub fn for_each_runtime<F>(runtime: Option<&RuntimeSpec>, mut f: F, _deterministic_order: bool)
 where
-  F: FnMut(Option<SmolStr>),
+  F: FnMut(Option<RuntimeNameId>),
 {
   match runtime {
     None => f(None),
     Some(runtime) => {
-      for r in runtime.iter() {
+      for r in runtime.ids() {
         f(Some(r));
       }
     }
@@ -1077,7 +1077,7 @@ impl ModuleCodeTemplate {
       |runtime| {
         if let Some(runtime_id) = runtime
           .as_ref()
-          .and_then(|runtime| chunk_graph.get_runtime_id(runtime.as_str()))
+          .and_then(|id| chunk_graph.get_runtime_id(RuntimeNamePool::name(*id).as_str()))
         {
           positive_runtime_ids.insert(runtime_id);
         }
@@ -1091,7 +1091,7 @@ impl ModuleCodeTemplate {
       |runtime| {
         if let Some(runtime_id) = runtime
           .as_ref()
-          .and_then(|runtime| chunk_graph.get_runtime_id(runtime.as_str()))
+          .and_then(|id| chunk_graph.get_runtime_id(RuntimeNamePool::name(*id).as_str()))
         {
           negative_runtime_ids.insert(runtime_id);
         }

@@ -23,12 +23,12 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use smol_str::{SmolStr, SmolStrBuilder};
 
-use crate::{EntryOptions, EntryRuntime};
+use crate::{EntryOptions, EntryRuntime, TinyBitSet};
 
 /// A dense, process-wide id for a runtime name.
 ///
 /// Ids are handed out by [`RuntimeNamePool`] and never change for the lifetime
-/// of the process, so a [`RuntimeBitmap`] keeps its meaning across compilations,
+/// of the process, so a [`TinyBitSet`] of ids keeps its meaning across compilations,
 /// incremental rebuilds and in-memory cache entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RuntimeNameId(u32);
@@ -37,6 +37,11 @@ impl RuntimeNameId {
   #[inline]
   fn index(self) -> usize {
     self.0 as usize
+  }
+
+  #[inline]
+  fn from_index(index: usize) -> Self {
+    Self(index as u32)
   }
 }
 
@@ -151,142 +156,25 @@ impl RuntimeNamePool {
   }
 }
 
-/// A canonical bitmap over [`RuntimeNameId`]s.
-///
-/// Canonical means trailing zero words are trimmed, so equal sets always have
-/// equal representations and therefore equal hashes.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
-#[cfg_attr(allocative, derive(rspack_allocative::Allocative))]
-pub struct RuntimeBitmap {
-  words: SmallVec<[u64; 1]>,
-}
-
-impl RuntimeBitmap {
-  pub fn insert(&mut self, id: RuntimeNameId) {
-    let index = id.index();
-    let word = index / 64;
-    if self.words.len() <= word {
-      self.words.resize(word + 1, 0);
-    }
-    self.words[word] |= 1u64 << (index % 64);
-  }
-
-  pub fn contains(&self, id: RuntimeNameId) -> bool {
-    let index = id.index();
-    self
-      .words
-      .get(index / 64)
-      .is_some_and(|word| (word >> (index % 64)) & 1 == 1)
-  }
-
-  pub fn len(&self) -> usize {
-    self
-      .words
-      .iter()
-      .map(|word| word.count_ones() as usize)
-      .sum()
-  }
-
-  pub fn is_empty(&self) -> bool {
-    self.words.iter().all(|word| *word == 0)
-  }
-
-  pub fn ids(&self) -> impl Iterator<Item = RuntimeNameId> + '_ {
-    self.words.iter().enumerate().flat_map(|(index, word)| {
-      let mut word = *word;
-      let base = (index * 64) as u32;
-      std::iter::from_fn(move || {
-        if word == 0 {
-          return None;
+/// The canonical key of a runtime bitmap: its names sorted by name and joined
+/// with `_`.
+pub fn runtime_key_of_bits(bits: &TinyBitSet) -> RuntimeKey {
+  let inner = read_pool();
+  let mut ids: SmallVec<[RuntimeNameId; 4]> =
+    bits.iter().map(RuntimeNameId::from_index).collect();
+  inner.sort_ids(&mut ids);
+  match ids.len() {
+    0 => RuntimeKey::default(),
+    1 => RuntimeKey::new(inner.name(ids[0])),
+    _ => {
+      let mut key = SmolStrBuilder::new();
+      for (index, id) in ids.into_iter().enumerate() {
+        if index > 0 {
+          key.push('_');
         }
-        let bit = word.trailing_zeros();
-        word &= word - 1;
-        Some(RuntimeNameId(base + bit))
-      })
-    })
-  }
-
-  pub fn union(&self, other: &Self) -> Self {
-    let len = self.words.len().max(other.words.len());
-    let mut bitmap = Self {
-      words: SmallVec::with_capacity(len),
-    };
-    for index in 0..len {
-      let a = self.words.get(index).copied().unwrap_or(0);
-      let b = other.words.get(index).copied().unwrap_or(0);
-      bitmap.words.push(a | b);
-    }
-    bitmap.trim();
-    bitmap
-  }
-
-  pub fn intersect(&self, other: &Self) -> Self {
-    let len = self.words.len().min(other.words.len());
-    let mut bitmap = Self {
-      words: SmallVec::with_capacity(len),
-    };
-    for index in 0..len {
-      bitmap.words.push(self.words[index] & other.words[index]);
-    }
-    bitmap.trim();
-    bitmap
-  }
-
-  pub fn difference(&self, other: &Self) -> Self {
-    let mut bitmap = Self {
-      words: SmallVec::with_capacity(self.words.len()),
-    };
-    for (index, word) in self.words.iter().enumerate() {
-      let other = other.words.get(index).copied().unwrap_or(0);
-      bitmap.words.push(word & !other);
-    }
-    bitmap.trim();
-    bitmap
-  }
-
-  pub fn is_subset(&self, other: &Self) -> bool {
-    self.words.iter().enumerate().all(|(index, word)| {
-      let other = other.words.get(index).copied().unwrap_or(0);
-      word & !other == 0
-    })
-  }
-
-  pub fn is_superset(&self, other: &Self) -> bool {
-    other.is_subset(self)
-  }
-
-  pub fn is_disjoint(&self, other: &Self) -> bool {
-    self.words.iter().enumerate().all(|(index, word)| {
-      let other = other.words.get(index).copied().unwrap_or(0);
-      word & other == 0
-    })
-  }
-
-  /// The canonical key of this bitmap: its names sorted by name and joined with
-  /// `_`.
-  pub fn key(&self) -> RuntimeKey {
-    let inner = read_pool();
-    let mut ids: SmallVec<[RuntimeNameId; 4]> = self.ids().collect();
-    inner.sort_ids(&mut ids);
-    match ids.len() {
-      0 => RuntimeKey::default(),
-      1 => RuntimeKey::new(inner.name(ids[0])),
-      _ => {
-        let mut key = SmolStrBuilder::new();
-        for (index, id) in ids.into_iter().enumerate() {
-          if index > 0 {
-            key.push('_');
-          }
-          key.push_str(inner.name(id).as_str());
-        }
-        key.finish()
+        key.push_str(inner.name(id).as_str());
       }
-    }
-  }
-
-  fn trim(&mut self) {
-    while self.words.last() == Some(&0) {
-      self.words.pop();
+      key.finish()
     }
   }
 }
@@ -295,7 +183,7 @@ impl RuntimeBitmap {
 #[derive(Debug, Default, Clone)]
 #[cfg_attr(allocative, derive(rspack_allocative::Allocative))]
 pub struct RuntimeSpec {
-  bits: RuntimeBitmap,
+  bits: TinyBitSet,
   /// Lazily built canonical key: the runtime names sorted by name and joined
   /// with `_`. Only needed when a spec is used as an external key (module
   /// hashes, cache keys, runtime ids).
@@ -357,28 +245,28 @@ impl RuntimeSpec {
   }
 
   pub fn from_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
-    let mut bits = RuntimeBitmap::default();
+    let mut bits = TinyBitSet::default();
     for name in names {
-      bits.insert(RuntimeNamePool::intern(name));
+      bits.insert(RuntimeNamePool::intern(name).index());
     }
-    Self::from_bitmap(bits)
+    Self::from_bits(bits)
   }
 
   pub fn from_id(id: RuntimeNameId) -> Self {
-    let mut bits = RuntimeBitmap::default();
-    bits.insert(id);
-    Self::from_bitmap(bits)
+    let mut bits = TinyBitSet::default();
+    bits.insert(id.index());
+    Self::from_bits(bits)
   }
 
   pub fn from_ids(ids: impl IntoIterator<Item = RuntimeNameId>) -> Self {
-    let mut bits = RuntimeBitmap::default();
+    let mut bits = TinyBitSet::default();
     for id in ids {
-      bits.insert(id);
+      bits.insert(id.index());
     }
-    Self::from_bitmap(bits)
+    Self::from_bits(bits)
   }
 
-  pub fn from_bitmap(bits: RuntimeBitmap) -> Self {
+  pub fn from_bits(bits: TinyBitSet) -> Self {
     Self {
       bits,
       key: OnceCell::new(),
@@ -386,11 +274,11 @@ impl RuntimeSpec {
   }
 
   pub fn from_runtimes<'a>(runtimes: impl IntoIterator<Item = &'a RuntimeSpec>) -> Self {
-    let mut bits = RuntimeBitmap::default();
+    let mut bits = TinyBitSet::default();
     for runtime in runtimes {
       bits = bits.union(&runtime.bits);
     }
-    Self::from_bitmap(bits)
+    Self::from_bits(bits)
   }
 
   pub fn from_entry(entry: &str, runtime: Option<&EntryRuntime>) -> Self {
@@ -409,8 +297,12 @@ impl RuntimeSpec {
     name.map(Self::from_name)
   }
 
-  pub fn bitmap(&self) -> &RuntimeBitmap {
+  pub fn bits(&self) -> &TinyBitSet {
     &self.bits
+  }
+
+  pub fn ids(&self) -> impl Iterator<Item = RuntimeNameId> + '_ {
+    self.bits.iter().map(RuntimeNameId::from_index)
   }
 
   pub fn len(&self) -> usize {
@@ -422,17 +314,17 @@ impl RuntimeSpec {
   }
 
   pub fn contains(&self, name: &str) -> bool {
-    RuntimeNamePool::get(name).is_some_and(|id| self.bits.contains(id))
+    RuntimeNamePool::get(name).is_some_and(|id| self.bits.contains(id.index()))
   }
 
   pub fn contains_id(&self, id: RuntimeNameId) -> bool {
-    self.bits.contains(id)
+    self.bits.contains(id.index())
   }
 
   /// The runtime names of this spec, ordered by name.
   pub fn iter(&self) -> impl Iterator<Item = SmolStr> + '_ {
     let inner = read_pool();
-    let mut ids: SmallVec<[RuntimeNameId; 4]> = self.bits.ids().collect();
+    let mut ids: SmallVec<[RuntimeNameId; 4]> = self.ids().collect();
     inner.sort_ids(&mut ids);
     let names: SmallVec<[SmolStr; 4]> = ids.into_iter().map(|id| inner.name(id)).collect();
     names.into_iter()
@@ -447,15 +339,15 @@ impl RuntimeSpec {
   }
 
   pub fn union(&self, other: &Self) -> Self {
-    Self::from_bitmap(self.bits.union(&other.bits))
+    Self::from_bits(self.bits.union(&other.bits))
   }
 
   pub fn intersect(&self, other: &Self) -> Self {
-    Self::from_bitmap(self.bits.intersect(&other.bits))
+    Self::from_bits(self.bits.intersect(&other.bits))
   }
 
   pub fn difference(&self, other: &Self) -> Self {
-    Self::from_bitmap(self.bits.difference(&other.bits))
+    Self::from_bits(self.bits.difference(&other.bits))
   }
 
   pub fn subtract(&self, other: &Self) -> Self {
@@ -475,17 +367,20 @@ impl RuntimeSpec {
   }
 
   pub fn as_str(&self) -> &str {
-    self.key.get_or_init(|| self.bits.key()).as_str()
+    self
+      .key
+      .get_or_init(|| runtime_key_of_bits(&self.bits))
+      .as_str()
   }
 }
 
 impl FromIterator<SmolStr> for RuntimeSpec {
   fn from_iter<T: IntoIterator<Item = SmolStr>>(iter: T) -> Self {
-    let mut bits = RuntimeBitmap::default();
+    let mut bits = TinyBitSet::default();
     for name in iter {
-      bits.insert(RuntimeNamePool::intern(name.as_str()));
+      bits.insert(RuntimeNamePool::intern(name.as_str()).index());
     }
-    Self::from_bitmap(bits)
+    Self::from_bits(bits)
   }
 }
 
@@ -599,14 +494,14 @@ pub fn filter_runtime(
     Some(runtime) => {
       let mut some = false;
       let mut every = true;
-      let mut result = RuntimeBitmap::default();
+      let mut result = TinyBitSet::default();
 
-      for id in runtime.bits.ids() {
+      for id in runtime.ids() {
         let cur = RuntimeSpec::from_id(id);
         let v = filter(Some(&cur));
         if v {
           some = true;
-          result.insert(id);
+          result.insert(id.index());
         } else {
           every = false;
         }
@@ -617,7 +512,7 @@ pub fn filter_runtime(
       } else if every {
         RuntimeCondition::Boolean(true)
       } else {
-        RuntimeCondition::Spec(RuntimeSpec::from_bitmap(result))
+        RuntimeCondition::Spec(RuntimeSpec::from_bits(result))
       }
     }
   }
@@ -688,7 +583,9 @@ pub fn subtract_runtime_condition(
 }
 
 pub fn get_runtime_key(runtime: &RuntimeSpec) -> &RuntimeKey {
-  runtime.key.get_or_init(|| runtime.bits.key())
+  runtime
+    .key
+    .get_or_init(|| runtime_key_of_bits(&runtime.bits))
 }
 
 pub fn compare_runtime(a: &RuntimeSpec, b: &RuntimeSpec) -> Ordering {
@@ -698,7 +595,7 @@ pub fn compare_runtime(a: &RuntimeSpec, b: &RuntimeSpec) -> Ordering {
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeSpecMap<T> {
   pub mode: RuntimeMode,
-  pub map: FxHashMap<RuntimeBitmap, T>,
+  pub map: FxHashMap<TinyBitSet, T>,
   pub single_runtime: Option<RuntimeSpec>,
   pub single_value: Option<T>,
 }
@@ -731,7 +628,7 @@ impl<T> RuntimeSpecMap<T> {
           None
         }
       }
-      RuntimeMode::Map => self.map.get(runtime.bitmap()),
+      RuntimeMode::Map => self.map.get(runtime.bits()),
     }
   }
 
@@ -747,7 +644,7 @@ impl<T> RuntimeSpecMap<T> {
           None
         }
       }
-      RuntimeMode::Map => self.map.get_mut(runtime.bitmap()),
+      RuntimeMode::Map => self.map.get_mut(runtime.bits()),
     }
   }
 
@@ -775,14 +672,12 @@ impl<T> RuntimeSpecMap<T> {
             .take()
             .expect("Expected single value exists");
 
-          self
-            .map
-            .insert(single_runtime.bitmap().clone(), single_value);
-          self.map.insert(runtime.bitmap().clone(), value);
+          self.map.insert(single_runtime.bits().clone(), single_value);
+          self.map.insert(runtime.bits().clone(), value);
         }
       }
       RuntimeMode::Map => {
-        self.map.insert(runtime.bitmap().clone(), value);
+        self.map.insert(runtime.bits().clone(), value);
       }
     }
   }
@@ -799,7 +694,7 @@ impl<T> RuntimeSpecMap<T> {
 pub enum RuntimeSpecMapValues<'a, T> {
   Empty,
   SingleEntry(std::option::Iter<'a, T>),
-  Map(hash_map::Values<'a, RuntimeBitmap, T>),
+  Map(hash_map::Values<'a, TinyBitSet, T>),
 }
 
 impl<'a, T> Iterator for RuntimeSpecMapValues<'a, T> {
@@ -824,19 +719,19 @@ impl<'a, T> Iterator for RuntimeSpecMapValues<'a, T> {
 
 #[derive(Default, Debug)]
 pub struct RuntimeSpecSet {
-  map: FxHashMap<RuntimeBitmap, RuntimeSpec>,
+  map: FxHashMap<TinyBitSet, RuntimeSpec>,
 }
 
 impl RuntimeSpecSet {
   pub fn set(&mut self, runtime: RuntimeSpec) {
-    self.map.insert(runtime.bitmap().clone(), runtime);
+    self.map.insert(runtime.bits().clone(), runtime);
   }
 
   pub fn contains(&self, runtime: &RuntimeSpec) -> bool {
-    self.map.contains_key(runtime.bitmap())
+    self.map.contains_key(runtime.bits())
   }
 
-  pub fn values(&self) -> hash_map::Values<'_, RuntimeBitmap, RuntimeSpec> {
+  pub fn values(&self) -> hash_map::Values<'_, TinyBitSet, RuntimeSpec> {
     self.map.values()
   }
 

@@ -5,7 +5,7 @@ use rspack_intern::Atom;
 use rustc_hash::FxHashMap as HashMap;
 
 use super::{ExportInfoData, ExportInfoTargetValue, ExportProvided, UsageState, UsedNameItem};
-use crate::{CanInlineUse, DependencyId, RuntimeSpec};
+use crate::{CanInlineUse, DependencyId, RuntimeNamePool, RuntimeSpec};
 
 impl ExportInfoData {
   pub fn get_used_name(
@@ -21,9 +21,7 @@ impl ExportInfoData {
       } else {
         let used_in_runtime = self.used_in_runtime()?;
         if let Some(runtime) = runtime
-          && runtime
-            .iter()
-            .all(|item| !used_in_runtime.contains_key(&item))
+          && runtime.ids().all(|id| !used_in_runtime.contains_key(&id))
         {
           return None;
         }
@@ -53,7 +51,7 @@ impl ExportInfoData {
       return !used_in_runtime.is_empty();
     };
 
-    runtime.iter().any(|r| used_in_runtime.contains_key(&r))
+    runtime.ids().any(|id| used_in_runtime.contains_key(&id))
   }
 
   pub fn get_used(&self, runtime: Option<&RuntimeSpec>) -> UsageState {
@@ -70,8 +68,8 @@ impl ExportInfoData {
         let runtime_len = runtime.len();
 
         if runtime_len <= used_len {
-          for item in runtime.iter() {
-            let Some(usage) = used_in_runtime.get(&item) else {
+          for id in runtime.ids() {
+            let Some(usage) = used_in_runtime.get(&id) else {
               continue;
             };
             if *usage == UsageState::Used {
@@ -81,7 +79,7 @@ impl ExportInfoData {
           }
         } else {
           for (rt, usage) in used_in_runtime.iter() {
-            if !runtime.contains(rt.as_str()) {
+            if !runtime.contains_id(*rt) {
               continue;
             }
             if *usage == UsageState::Used {
@@ -157,7 +155,7 @@ impl ExportInfoData {
 
       for (runtime, used) in used_in_runtime.iter() {
         let list = map.entry(*used).or_insert(vec![]);
-        list.push(runtime);
+        list.push(RuntimeNamePool::name(*runtime));
       }
 
       let specific_info: Vec<String> = map
