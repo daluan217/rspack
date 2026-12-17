@@ -92,10 +92,14 @@ impl RuntimeNamePoolInner {
       .unwrap_or_default()
   }
 
-  fn sort_ids(&self, ids: &mut SmallVec<[RuntimeNameId; 4]>) {
+  /// The ids set in `bits`, ordered by name instead of by id.
+  fn sorted_ids(&self, bits: &TinyBitSet) -> SmallVec<[RuntimeNameId; 4]> {
+    let mut ids: SmallVec<[RuntimeNameId; 4]> =
+      bits.iter().map(RuntimeNameId::from_index).collect();
     if ids.len() > 1 {
       ids.sort_unstable_by_key(|id| self.rank[id.index()]);
     }
+    ids
   }
 }
 
@@ -160,9 +164,7 @@ impl RuntimeNamePool {
 /// with `_`.
 pub fn runtime_key_of_bits(bits: &TinyBitSet) -> RuntimeKey {
   let inner = read_pool();
-  let mut ids: SmallVec<[RuntimeNameId; 4]> =
-    bits.iter().map(RuntimeNameId::from_index).collect();
-  inner.sort_ids(&mut ids);
+  let ids = inner.sorted_ids(bits);
   match ids.len() {
     0 => RuntimeKey::default(),
     1 => RuntimeKey::new(inner.name(ids[0])),
@@ -301,8 +303,18 @@ impl RuntimeSpec {
     &self.bits
   }
 
+  /// The ids of this spec, ordered by id.
+  ///
+  /// Ids are handed out in interning order, which depends on the order modules
+  /// happened to be parsed, so this order is not stable across processes. Use
+  /// [`RuntimeSpec::sorted_ids`] when the order is observable.
   pub fn ids(&self) -> impl Iterator<Item = RuntimeNameId> + '_ {
     self.bits.iter().map(RuntimeNameId::from_index)
+  }
+
+  /// The ids of this spec, ordered by runtime name.
+  pub fn sorted_ids(&self) -> impl Iterator<Item = RuntimeNameId> + '_ {
+    read_pool().sorted_ids(&self.bits).into_iter()
   }
 
   pub fn len(&self) -> usize {
@@ -324,9 +336,11 @@ impl RuntimeSpec {
   /// The runtime names of this spec, ordered by name.
   pub fn iter(&self) -> impl Iterator<Item = SmolStr> + '_ {
     let inner = read_pool();
-    let mut ids: SmallVec<[RuntimeNameId; 4]> = self.ids().collect();
-    inner.sort_ids(&mut ids);
-    let names: SmallVec<[SmolStr; 4]> = ids.into_iter().map(|id| inner.name(id)).collect();
+    let names: SmallVec<[SmolStr; 4]> = inner
+      .sorted_ids(&self.bits)
+      .into_iter()
+      .map(|id| inner.name(id))
+      .collect();
     names.into_iter()
   }
 
@@ -741,5 +755,33 @@ impl RuntimeSpecSet {
 
   pub fn is_empty(&self) -> bool {
     self.len() == 0
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn runtime_names_are_ordered_by_name() {
+    // Intern the names out of alphabetical order: iteration must not depend on
+    // the order the pool handed out ids.
+    let spec = RuntimeSpec::from_names(["runtime_c", "runtime_a", "runtime_b"]);
+
+    let names: Vec<SmolStr> = spec.iter().collect();
+    assert_eq!(
+      names,
+      ["runtime_a", "runtime_b", "runtime_c"].map(SmolStr::new)
+    );
+
+    // `sorted_ids` follows the same order as `iter`.
+    let sorted_ids: Vec<RuntimeNameId> = spec.sorted_ids().collect();
+    assert_eq!(
+      sorted_ids,
+      names
+        .iter()
+        .map(|name| RuntimeNamePool::get(name).expect("interned"))
+        .collect::<Vec<_>>()
+    );
   }
 }

@@ -758,8 +758,9 @@ fn subtract_runtime(a: Option<&RuntimeSpec>, b: Option<&RuntimeSpec>) -> Option<
 /// Calls `f` for every runtime of `runtime`, or once with `None` when the
 /// runtime is absent.
 ///
-/// [`RuntimeSpec::iter`] always yields names in name order, so the iteration is
-/// deterministic regardless of `_deterministic_order`.
+/// Runtimes are visited in name order, so callers that feed the result into a
+/// hasher get the same result in every process; `_deterministic_order` is kept
+/// for call-site compatibility and makes no difference.
 pub fn for_each_runtime<F>(runtime: Option<&RuntimeSpec>, mut f: F, _deterministic_order: bool)
 where
   F: FnMut(Option<RuntimeNameId>),
@@ -767,8 +768,8 @@ where
   match runtime {
     None => f(None),
     Some(runtime) => {
-      for r in runtime.ids() {
-        f(Some(r));
+      for id in runtime.sorted_ids() {
+        f(Some(id));
       }
     }
   }
