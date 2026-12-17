@@ -52,7 +52,7 @@ async fn create_module_hashes_pass_impl(compilation: &mut Compilation) -> Result
         .get_module_runtimes(*mi, &compilation.build_chunk_graph_artifact.chunk_by_ukey);
       let module_runtime_keys = module_runtimes
         .values()
-        .map(get_runtime_key)
+        .map(RuntimeSpec::bitmap)
         .collect::<HashSet<_>>();
 
       if let Some(runtime_map) = compilation.cgm_hash_artifact.get_runtime_map(mi) {
@@ -87,7 +87,7 @@ async fn create_module_hashes_pass_impl(compilation: &mut Compilation) -> Result
           }
 
           for runtime_key in runtime_map.map.keys() {
-            if !module_runtime_keys.contains(runtime_key) {
+            if !module_runtime_keys.contains(&runtime_key) {
               modules.insert(*mi);
               break;
             }

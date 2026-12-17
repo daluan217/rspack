@@ -144,17 +144,11 @@ impl ModuleGraphConnection {
           // the optimization phase hasn't run yet.
           return Ok(JsConnectionState::Bool(true));
         };
-        let runtime_spec = runtime.map(|r| {
-          let mut set = ustr::UstrSet::default();
-          match r {
-            napi::Either::A(s) => {
-              set.insert(s.into());
-            }
-            napi::Either::B(vec) => {
-              set.extend(vec.iter().map(String::as_str).map(ustr::Ustr::from));
-            }
+        let runtime_spec = runtime.map(|r| match r {
+          napi::Either::A(name) => rspack_core::RuntimeSpec::from_name(&name),
+          napi::Either::B(names) => {
+            rspack_core::RuntimeSpec::from_names(names.iter().map(String::as_str))
           }
-          rspack_core::RuntimeSpec::new(set)
         });
         let default_mgc: rspack_core::ModuleGraphCacheArtifact = Default::default();
         let module_graph_cache = compilation

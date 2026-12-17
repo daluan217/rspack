@@ -38,7 +38,7 @@ impl StatsReasonViewRequest<'_> {
   pub(super) fn matches(&self, other: Option<&RuntimeSpec>) -> bool {
     match (self.runtime, other) {
       (None, None) => true,
-      (Some(a), Some(b)) => a.len() == b.len() && a.iter().all(|name| b.contains(name)),
+      (Some(a), Some(b)) => a.len() == b.len() && a.iter().all(|name| b.contains(name.as_str())),
       _ => false,
     }
   }

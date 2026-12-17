@@ -97,7 +97,7 @@ impl ExportInfoData {
     if let Some(runtime) = runtime {
       let used_in_runtime = self.used_in_runtime_mut();
       let mut changed = false;
-      for &k in runtime.iter() {
+      for k in runtime.iter() {
         match used_in_runtime.entry(k) {
           Entry::Occupied(mut occ) => match (&new_value, occ.get()) {
             (new, _) if new == &UsageState::Unused => {
@@ -140,7 +140,7 @@ impl ExportInfoData {
       let used_in_runtime = self.used_in_runtime_mut();
       let mut changed = false;
 
-      for &k in runtime.iter() {
+      for k in runtime.iter() {
         match used_in_runtime.entry(k) {
           Entry::Occupied(mut occ) => match (&new_value, occ.get()) {
             (new, old) if condition(old) && new == &UsageState::Unused => {

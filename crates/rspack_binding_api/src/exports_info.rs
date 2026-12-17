@@ -56,8 +56,8 @@ impl JsExportsInfo {
     let exports_info = self.exports_info;
     self.with_compilation(|compilation| {
       let runtime: Option<RuntimeSpec> = js_runtime.map(|js_rt| match js_rt {
-        Either::A(str) => std::iter::once(str).map(Into::into).collect(),
-        Either::B(vec) => vec.into_iter().map(Into::into).collect(),
+        Either::A(name) => RuntimeSpec::from_name(&name),
+        Either::B(names) => RuntimeSpec::from_names(names.iter().map(String::as_str)),
       });
       Ok(
         exports_info
@@ -72,8 +72,8 @@ impl JsExportsInfo {
     let exports_info = self.exports_info;
     self.with_compilation(|compilation| {
       let runtime: Option<RuntimeSpec> = js_runtime.map(|js_rt| match js_rt {
-        Either::A(str) => std::iter::once(str).map(Into::into).collect(),
-        Either::B(vec) => vec.into_iter().map(Into::into).collect(),
+        Either::A(name) => RuntimeSpec::from_name(&name),
+        Either::B(names) => RuntimeSpec::from_names(names.iter().map(String::as_str)),
       });
       Ok(
         exports_info
@@ -92,8 +92,8 @@ impl JsExportsInfo {
         .try_write()
         .ok_or_else(exports_info_unavailable)?;
       let runtime: Option<RuntimeSpec> = js_runtime.map(|js_rt| match js_rt {
-        Either::A(str) => std::iter::once(str).map(Into::into).collect(),
-        Either::B(vec) => vec.into_iter().map(Into::into).collect(),
+        Either::A(name) => RuntimeSpec::from_name(&name),
+        Either::B(names) => RuntimeSpec::from_names(names.iter().map(String::as_str)),
       });
       Ok(
         exports_info
@@ -115,8 +115,8 @@ impl JsExportsInfo {
     let exports_info = self.exports_info;
     self.with_compilation(|compilation| {
       let runtime: Option<RuntimeSpec> = js_runtime.map(|js_rt| match js_rt {
-        Either::A(str) => std::iter::once(str).map(Into::into).collect(),
-        Either::B(vec) => vec.into_iter().map(Into::into).collect(),
+        Either::A(name) => RuntimeSpec::from_name(&name),
+        Either::B(names) => RuntimeSpec::from_names(names.iter().map(String::as_str)),
       });
       let names = match js_name {
         Either::A(s) => vec![Atom::from(s)],

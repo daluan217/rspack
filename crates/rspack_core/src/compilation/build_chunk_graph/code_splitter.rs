@@ -337,6 +337,9 @@ impl CgiUkey {
   }
 }
 
+// `RuntimeSpec`'s `OnceCell` only caches the derived key string; `Hash`/`Eq`
+// depend on its immutable bitmap, so using it as a map key is sound.
+#[allow(clippy::mutable_key_type)]
 pub(crate) type BlockModulesRuntimeMap = HashMap<Option<Arc<RuntimeSpec>>, BlockConnectionMap>;
 
 // Queue is used to debug code-splitting,

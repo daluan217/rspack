@@ -23,7 +23,7 @@ impl ExportInfoData {
         if let Some(runtime) = runtime
           && runtime
             .iter()
-            .all(|item| !used_in_runtime.contains_key(item))
+            .all(|item| !used_in_runtime.contains_key(&item))
         {
           return None;
         }
@@ -53,7 +53,7 @@ impl ExportInfoData {
       return !used_in_runtime.is_empty();
     };
 
-    runtime.iter().any(|r| used_in_runtime.contains_key(r))
+    runtime.iter().any(|r| used_in_runtime.contains_key(&r))
   }
 
   pub fn get_used(&self, runtime: Option<&RuntimeSpec>) -> UsageState {
@@ -71,7 +71,7 @@ impl ExportInfoData {
 
         if runtime_len <= used_len {
           for item in runtime.iter() {
-            let Some(usage) = used_in_runtime.get(item) else {
+            let Some(usage) = used_in_runtime.get(&item) else {
               continue;
             };
             if *usage == UsageState::Used {
@@ -81,7 +81,7 @@ impl ExportInfoData {
           }
         } else {
           for (rt, usage) in used_in_runtime.iter() {
-            if !runtime.contains(rt) {
+            if !runtime.contains(rt.as_str()) {
               continue;
             }
             if *usage == UsageState::Used {
