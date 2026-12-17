@@ -3,7 +3,9 @@
 use std::{cmp::Ordering, sync::Arc};
 
 use rspack_core::{
-  RuntimeCondition, RuntimeNameId, RuntimeNames, RuntimeSpec, cache::CacheCodec, compare_runtime,
+  RuntimeCondition, RuntimeNameId, RuntimeNames, RuntimeSpec,
+  cache::{CacheCodec, CacheCodecContext},
+  compare_runtime,
 };
 use rspack_hash::{HashFunction, RspackHash, RspackHasher};
 
@@ -80,9 +82,9 @@ fn cacheable_roundtrip_interns_into_the_context_names() {
   let runtime_names = Arc::new(RuntimeNames::new());
   let spec = RuntimeSpec::from_names(&runtime_names, ["b", "a"]);
 
-  let codec = CacheCodec::new(None);
+  let codec = CacheCodec::new(None, CacheCodecContext::new(runtime_names.clone()));
   let bytes = codec.encode(&spec).expect("encode");
-  let restored: RuntimeSpec = codec.decode(&bytes, Some(&runtime_names)).expect("decode");
+  let restored: RuntimeSpec = codec.decode(&bytes).expect("decode");
   assert_eq!(restored, spec);
   assert_eq!(restored.as_str(), "a_b");
   assert!(
@@ -91,8 +93,18 @@ fn cacheable_roundtrip_interns_into_the_context_names() {
       .is_some_and(|other| Arc::ptr_eq(other, &runtime_names))
   );
 
-  // Without runtime names the cached names cannot be interned.
-  assert!(codec.decode::<RuntimeSpec>(&bytes, None).is_err());
+  // Another compiler decoding the same entry interns the cached names into its
+  // own runtime names instead.
+  let other_names = Arc::new(RuntimeNames::new());
+  let other_codec = CacheCodec::new(None, CacheCodecContext::new(other_names.clone()));
+  let other: RuntimeSpec = other_codec.decode(&bytes).expect("decode");
+  assert_eq!(other.as_str(), "a_b");
+  assert!(
+    other
+      .runtime_names()
+      .is_some_and(|names| Arc::ptr_eq(names, &other_names))
+  );
+  assert_ne!(other, spec);
 }
 
 #[test]

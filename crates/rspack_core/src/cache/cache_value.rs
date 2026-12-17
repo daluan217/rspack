@@ -7,7 +7,7 @@ use rspack_cacheable::{
 use rspack_error::Result;
 
 use super::etag::Etag;
-use crate::{RuntimeNames, cache::CacheCodec};
+use crate::cache::CacheCodec;
 
 /// Shared immutable cache value.
 ///
@@ -74,12 +74,8 @@ where
 }
 
 pub(super) type CacheValueEncoder = fn(&CacheEntry, &CacheCodec) -> Result<Vec<u8>>;
-pub(super) type CacheValueDecoder = fn(
-  &[u8],
-  Option<&Etag>,
-  &CacheCodec,
-  Option<&Arc<RuntimeNames>>,
-) -> Result<Option<ErasedCacheValue>>;
+pub(super) type CacheValueDecoder =
+  fn(&[u8], Option<&Etag>, &CacheCodec) -> Result<Option<ErasedCacheValue>>;
 
 /// Type-erased value used only inside the shared cache layers.
 #[derive(Clone)]
@@ -169,8 +165,7 @@ fn decode_cache_entry<T: CacheValueData>(
   bytes: &[u8],
   etag: Option<&Etag>,
   codec: &CacheCodec,
-  runtime_names: Option<&Arc<RuntimeNames>>,
 ) -> Result<Option<ErasedCacheValue>> {
-  let entry = codec.decode::<StoredCacheEntry<T>>(bytes, runtime_names)?;
+  let entry = codec.decode::<StoredCacheEntry<T>>(bytes)?;
   Ok((entry.etag.as_ref() == etag).then(|| ErasedCacheValue::new(entry.value)))
 }

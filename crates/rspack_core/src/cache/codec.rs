@@ -13,9 +13,8 @@ use crate::RuntimeNames;
 #[derive(Debug, Clone)]
 pub(crate) struct Context {
   portable_project_root: Option<Utf8PathBuf>,
-  /// The runtime names [`crate::RuntimeSpec`] deserialization interns into,
-  /// passed per decode call by the compilation that owns the cache entry.
-  runtime_names: Option<Arc<RuntimeNames>>,
+  /// The runtime names of the compiler that owns the cache entry.
+  runtime_names: Arc<RuntimeNames>,
 }
 
 impl rspack_cacheable::CacheableContext for Context {
@@ -27,10 +26,8 @@ impl rspack_cacheable::CacheableContext for Context {
 /// The runtime names registered in the cacheable context, if any.
 pub(crate) fn runtime_names_of<'a>(guard: &'a ContextGuard<'_>) -> Option<&'a Arc<RuntimeNames>> {
   let context: &'a dyn rspack_cacheable::CacheableContext = &**guard;
-  (context as &dyn std::any::Any)
-    .downcast_ref::<Context>()?
-    .runtime_names
-    .as_ref()
+  let context = (context as &dyn std::any::Any).downcast_ref::<Context>()?;
+  Some(&context.runtime_names)
 }
 
 /// Cache codec for encoding and decoding cacheable data
@@ -41,23 +38,47 @@ pub(crate) fn runtime_names_of<'a>(guard: &'a ContextGuard<'_>) -> Option<&'a Ar
 /// # Example
 ///
 /// ```ignore
-/// let codec = CacheCodec::new(portable_project_root);
+/// let context = CacheCodecContext::new(runtime_names);
+/// let codec = CacheCodec::new(portable_project_root, context);
 ///
 /// // Encode data to bytes
 /// let bytes = codec.encode(&my_data)?;
 ///
 /// // Decode bytes back to data
-/// let my_data: MyType = codec.decode(&bytes, None)?;
+/// let my_data: MyType = codec.decode(&bytes)?;
 /// ```
 #[derive(Debug, Clone)]
 pub struct CacheCodec {
   portable_project_root: Option<Utf8PathBuf>,
+  context: CacheCodecContext,
+}
+
+/// Context passed to cached values while encoding and decoding them.
+///
+/// A cached [`crate::RuntimeSpec`] stores names, so decoding has to intern them
+/// into the runtime names of the compiler that owns the cache entry. Grouping
+/// the codec inputs lets them gain more context later without changing the
+/// signature of every cache layer.
+#[derive(Debug, Clone)]
+pub struct CacheCodecContext {
+  runtime_names: Arc<RuntimeNames>,
+}
+
+impl CacheCodecContext {
+  pub fn new(runtime_names: Arc<RuntimeNames>) -> Self {
+    Self { runtime_names }
+  }
+
+  pub fn runtime_names(&self) -> &Arc<RuntimeNames> {
+    &self.runtime_names
+  }
 }
 
 impl CacheCodec {
-  pub fn new(portable_project_root: Option<Utf8PathBuf>) -> Self {
+  pub fn new(portable_project_root: Option<Utf8PathBuf>, context: CacheCodecContext) -> Self {
     Self {
       portable_project_root,
+      context,
     }
   }
 
@@ -67,21 +88,21 @@ impl CacheCodec {
   {
     let context = Context {
       portable_project_root: self.portable_project_root.clone(),
-      runtime_names: None,
+      runtime_names: self.context.runtime_names.clone(),
     };
     to_bytes(data, &context).map_err(rspack_error::Error::from_error)
   }
 
-  /// Decodes a cached value. `runtime_names` is the compilation's runtime
-  /// names; a cached [`crate::RuntimeSpec`] interns its names into them.
-  pub fn decode<T>(&self, bytes: &[u8], runtime_names: Option<&Arc<RuntimeNames>>) -> Result<T>
+  /// Decodes a cached value; a cached [`crate::RuntimeSpec`] interns its names
+  /// into the runtime names of this codec's [`CacheCodecContext`].
+  pub fn decode<T>(&self, bytes: &[u8]) -> Result<T>
   where
     T: Archive,
     T::Archived: for<'a> CheckBytes<Validator<'a>> + Deserialize<T, Deserializer>,
   {
     let context = Context {
       portable_project_root: self.portable_project_root.clone(),
-      runtime_names: runtime_names.cloned(),
+      runtime_names: self.context.runtime_names.clone(),
     };
     from_bytes(bytes, &context).map_err(rspack_error::Error::from_error)
   }

@@ -13,7 +13,10 @@ use super::{
   Cache, CompilerCache, FileCacheStrategy, IdleFileCache, MemoryCache,
   idle_file_cache::DEFAULT_IDLE_TIMEOUT,
 };
-use crate::{CacheOptions, CompilerOptions, RuntimeNames, StorageOptions, cache::CacheCodec};
+use crate::{
+  CacheOptions, CompilerOptions, RuntimeNames, StorageOptions,
+  cache::{CacheCodec, CacheCodecContext},
+};
 
 static MEMORY_LOADER_CACHE: LazyLock<ArcSwapWeak<LoaderCache>> = LazyLock::new(Default::default);
 static PERSISTENT_LOADER_CACHES: LazyLock<InternedPathDashMap<PersistentLoaderCacheEntry>> =
@@ -140,6 +143,7 @@ pub(crate) fn create_loader_cache(
   };
 
   let logger = logger();
+  let runtime_names = Arc::new(RuntimeNames::default());
   // Read-only policy is enforced by each compiler before storing loader results.
   let strategy = FileCacheStrategy::new(
     false,
@@ -147,7 +151,10 @@ pub(crate) fn create_loader_cache(
     // Ignore top-level `cache.version`; per-rule `cache.version` is part of each entry's etag.
     String::new(),
     Default::default(),
-    Arc::new(CacheCodec::new(None)),
+    Arc::new(CacheCodec::new(
+      None,
+      CacheCodecContext::new(runtime_names.clone()),
+    )),
     // Omit FileSystemInfo to skip database-wide build dependency tracking.
     None,
     Arc::clone(&logger),
@@ -166,7 +173,7 @@ pub(crate) fn create_loader_cache(
       options.max_memory_generations.map(MemoryCache::new),
       Some(file_cache),
       logger,
-      Arc::new(RuntimeNames::default()),
+      runtime_names,
     ),
     Some(key),
   );

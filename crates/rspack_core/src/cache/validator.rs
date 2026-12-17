@@ -93,7 +93,7 @@ impl CacheValidator {
     let Some(data) = data else {
       return Ok(CacheValidatorResult::InvalidError);
     };
-    let validator = self.codec.decode::<CacheValidatorData>(data, None)?;
+    let validator = self.codec.decode::<CacheValidatorData>(data)?;
     if !validator.has_same_version(&self.data()) {
       return Ok(CacheValidatorResult::InvalidVersion);
     }

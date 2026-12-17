@@ -17,7 +17,7 @@ use super::{
   snapshot::FileSystemInfo,
   validator::{CacheValidator, CacheValidatorResult},
 };
-use crate::{InfrastructureLogger, Logger, RuntimeNames, cache::CacheCodec};
+use crate::{InfrastructureLogger, Logger, cache::CacheCodec};
 
 const VALIDATOR_KEY: &str = "validator";
 
@@ -299,7 +299,6 @@ impl FileCacheStrategy {
     key: &CacheKey,
     etag: Option<&Etag>,
     decoder: CacheValueDecoder,
-    runtime_names: Option<&Arc<RuntimeNames>>,
   ) -> Option<ErasedCacheValue> {
     let state_guard = self.read_state();
     let state = state_guard.as_ref()?;
@@ -320,7 +319,7 @@ impl FileCacheStrategy {
       }
     };
     let entry = entry?;
-    match decoder(&entry, etag, &self.codec, runtime_names) {
+    match decoder(&entry, etag, &self.codec) {
       Ok(decoded) => decoded,
       Err(e) => {
         self

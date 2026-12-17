@@ -82,7 +82,7 @@ impl Cache {
       return None;
     };
 
-    match file_cache.restore::<T>(key.clone(), etag.clone(), Some(&self.runtime_names)) {
+    match file_cache.restore::<T>(key.clone(), etag.clone()) {
       Some(value) => {
         if let Some(memory_cache) = &storage.memory_cache {
           memory_cache.store(key, etag, value.clone());
