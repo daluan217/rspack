@@ -114,7 +114,7 @@ impl Compiler {
         self.output_filesystem.clone(),
         true,
         self.compiler_context.clone(),
-        self.runtime_name_pool.clone(),
+        self.runtime_names.clone(),
       );
       next_compilation.hot_index = self.compilation.hot_index;
 

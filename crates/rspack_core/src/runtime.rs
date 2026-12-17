@@ -8,7 +8,7 @@ use std::{
   },
 };
 
-use arc_swap::ArcSwapOption;
+use arc_swap::ArcSwap;
 use dashmap::mapref::entry::Entry as DashEntry;
 use once_cell::sync::OnceCell;
 use rspack_cacheable::{
@@ -23,7 +23,7 @@ use smol_str::{SmolStr, SmolStrBuilder};
 
 use crate::{EntryOptions, EntryRuntime, TinyBitSet};
 
-/// A dense id for a runtime name, scoped to the [`RuntimeNamePool`] that handed
+/// A dense id for a runtime name, scoped to the [`RuntimeNames`] that handed
 /// it out.
 ///
 /// Ids never change for the lifetime of a compiler, so a [`TinyBitSet`] of ids
@@ -44,21 +44,59 @@ impl RuntimeNameId {
   }
 }
 
-/// The consumption-phase view of a [`RuntimeNamePool`]: an immutable snapshot
-/// that resolves ids to names through a `Vec` and names to ids through a hash
-/// map, so reads never touch the concurrent interner.
-struct FrozenRuntimeNames {
-  /// `id -> name`
-  names: Vec<SmolStr>,
-  /// `name -> id`
-  ids: FxHashMap<SmolStr, RuntimeNameId>,
+/// The collection-phase interner of runtime names.
+///
+/// Names are interned concurrently into a [`FxDashMap`], which only takes
+/// per-shard locks, while the module graph and the chunk graph are built.
+/// [`RuntimeNamePool::freeze`] turns the interner into the immutable
+/// [`FrozenRuntimeNames`] snapshot the consumption phase reads from, so a pool
+/// only exists while a build is collecting names.
+pub struct RuntimeNamePool {
+  /// `name -> id`. Names are never removed, so ids stay valid for the lifetime
+  /// of the compiler.
+  names: FxDashMap<SmolStr, RuntimeNameId>,
+  next_id: AtomicU32,
 }
 
-impl FrozenRuntimeNames {
-  fn collect(collecting: &FxDashMap<SmolStr, RuntimeNameId>) -> Self {
-    let mut names = vec![SmolStr::default(); collecting.len()];
-    let mut ids = FxHashMap::with_capacity_and_hasher(collecting.len(), Default::default());
-    for entry in collecting.iter() {
+impl Default for RuntimeNamePool {
+  fn default() -> Self {
+    Self {
+      names: FxDashMap::default(),
+      next_id: AtomicU32::new(0),
+    }
+  }
+}
+
+impl RuntimeNamePool {
+  fn intern(&self, name: &str) -> RuntimeNameId {
+    match self.names.entry(SmolStr::new(name)) {
+      DashEntry::Occupied(entry) => *entry.get(),
+      DashEntry::Vacant(entry) => {
+        let id = RuntimeNameId(self.next_id.fetch_add(1, AtomicOrdering::Relaxed));
+        entry.insert(id);
+        id
+      }
+    }
+  }
+
+  fn get(&self, name: &str) -> Option<RuntimeNameId> {
+    self.names.get(name).map(|id| *id)
+  }
+
+  fn name(&self, id: RuntimeNameId) -> SmolStr {
+    self
+      .names
+      .iter()
+      .find_map(|entry| (*entry.value() == id).then(|| entry.key().clone()))
+      .unwrap_or_default()
+  }
+
+  /// Ends the collection phase: snapshots `id -> name` into a `Vec` and
+  /// `name -> id` into a hash map.
+  fn freeze(&self) -> FrozenRuntimeNames {
+    let mut names = vec![SmolStr::default(); self.names.len()];
+    let mut ids = FxHashMap::with_capacity_and_hasher(self.names.len(), Default::default());
+    for entry in self.names.iter() {
       let name = entry.key();
       let id = *entry.value();
       if let Some(slot) = names.get_mut(id.index()) {
@@ -66,11 +104,61 @@ impl FrozenRuntimeNames {
       }
       ids.insert(name.clone(), id);
     }
+    FrozenRuntimeNames { names, ids }
+  }
+
+  /// Starts a new collection phase from a frozen snapshot. Ids are kept, so
+  /// runtime specs of incremental artifacts stay valid across rebuilds.
+  fn thaw(frozen: &FrozenRuntimeNames) -> Self {
+    let names = FxDashMap::with_capacity_and_hasher(frozen.names.len(), Default::default());
+    for (index, name) in frozen.names.iter().enumerate() {
+      names.insert(name.clone(), RuntimeNameId::from_index(index));
+    }
+    Self {
+      names,
+      next_id: AtomicU32::new(frozen.names.len() as u32),
+    }
+  }
+}
+
+/// The consumption-phase view of the runtime names: an immutable snapshot that
+/// resolves ids to names through a `Vec` and names to ids through a hash map,
+/// so reads never touch a concurrent structure.
+pub struct FrozenRuntimeNames {
+  /// `id -> name`
+  names: Vec<SmolStr>,
+  /// `name -> id`
+  ids: FxHashMap<SmolStr, RuntimeNameId>,
+}
+
+impl FrozenRuntimeNames {
+  fn name(&self, id: RuntimeNameId) -> SmolStr {
+    self.names.get(id.index()).cloned().unwrap_or_default()
+  }
+
+  fn get(&self, name: &str) -> Option<RuntimeNameId> {
+    self.ids.get(name).copied()
+  }
+
+  /// A copy of this snapshot with `name` interned, used for names that show up
+  /// after the collection phase (a JS API or a cache restore can add one).
+  fn with_interned(&self, name: &str) -> Self {
+    let id = RuntimeNameId::from_index(self.names.len());
+    let mut names = self.names.clone();
+    names.push(SmolStr::new(name));
+    let mut ids = self.ids.clone();
+    ids.insert(SmolStr::new(name), id);
     Self { names, ids }
   }
 }
 
-/// The interner of runtime names owned by a compiler.
+/// What a [`RuntimeNames`] handle currently points at.
+enum RuntimeNameTables {
+  Collecting(RuntimeNamePool),
+  Frozen(FrozenRuntimeNames),
+}
+
+/// The runtime names of one compiler, in whichever phase it currently is.
 ///
 /// Runtime names come from the user's `entry` / `entry.runtime` configuration,
 /// from `runtimeChunk`, and from a few internally synthesized names (worker
@@ -79,131 +167,124 @@ impl FrozenRuntimeNames {
 /// [`RuntimeNameId`] stable enough to be stored inside cached and incrementally
 /// recovered [`RuntimeSpec`]s.
 ///
-/// Interning happens in two phases:
+/// The handle is shared by the compiler, its compilations and every
+/// [`RuntimeSpec`], and switches between two phases:
 ///
-/// * **Collection**: while the module graph and the chunk graph are built, names
-///   are interned concurrently into a [`FxDashMap`], which only takes per-shard
-///   locks.
-/// * **Consumption**: [`RuntimeNamePool::freeze`] publishes an immutable
-///   snapshot that resolves ids through a `Vec` and names through a hash map, so
-///   reads after the collection phase are lock-free.
+/// * **Collection**: [`RuntimeNames::begin_collection`] points it at a
+///   [`RuntimeNamePool`], which interns names concurrently while the module
+///   graph and the chunk graph are built.
+/// * **Consumption**: [`RuntimeNames::freeze`] replaces the pool with a
+///   [`FrozenRuntimeNames`] snapshot, so reads during codegen, hashing and
+///   rendering are lock-free.
 ///
-/// The snapshot is rebuilt when a name is interned after the freeze (a JS API or
-/// a cache restore can still introduce one), and is dropped by
-/// [`RuntimeNamePool::begin_collection`] when the next build starts.
-pub struct RuntimeNamePool {
-  /// `name -> id`: the collection-phase interner. Names are never removed.
-  collecting: FxDashMap<SmolStr, RuntimeNameId>,
-  next_id: AtomicU32,
-  frozen: ArcSwapOption<FrozenRuntimeNames>,
+/// The switch goes through an atomic pointer, so a rebuild can thaw the
+/// snapshot back into a pool while specs of the previous build keep resolving
+/// their ids through the same handle. A name interned during the consumption
+/// phase (a JS API or a cache restore can introduce one) publishes a new
+/// snapshot that includes it.
+pub struct RuntimeNames {
+  tables: ArcSwap<RuntimeNameTables>,
 }
 
-impl Default for RuntimeNamePool {
+impl Default for RuntimeNames {
   fn default() -> Self {
     Self {
-      collecting: FxDashMap::default(),
-      next_id: AtomicU32::new(0),
-      frozen: ArcSwapOption::empty(),
+      tables: ArcSwap::from_pointee(RuntimeNameTables::Collecting(RuntimeNamePool::default())),
     }
   }
 }
 
-impl std::fmt::Debug for RuntimeNamePool {
+impl std::fmt::Debug for RuntimeNames {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.debug_struct("RuntimeNamePool")
-      .field("len", &self.collecting.len())
-      .finish()
+    match &**self.tables.load() {
+      RuntimeNameTables::Collecting(pool) => f
+        .debug_tuple("RuntimeNamePool")
+        .field(&pool.names.len())
+        .finish(),
+      RuntimeNameTables::Frozen(frozen) => f
+        .debug_tuple("FrozenRuntimeNames")
+        .field(&frozen.names.len())
+        .finish(),
+    }
   }
 }
 
-impl RuntimeNamePool {
+impl RuntimeNames {
   pub fn new() -> Self {
     Self::default()
   }
 
   /// Interns `name`, returning its stable id.
   pub fn intern(&self, name: &str) -> RuntimeNameId {
-    if let Some(frozen) = self.frozen.load().as_ref()
-      && let Some(id) = frozen.ids.get(name)
-    {
-      return *id;
-    }
-
-    let id = match self.collecting.entry(SmolStr::new(name)) {
-      DashEntry::Occupied(entry) => *entry.get(),
-      DashEntry::Vacant(entry) => {
-        let id = RuntimeNameId(self.next_id.fetch_add(1, AtomicOrdering::Relaxed));
-        entry.insert(id);
-        id
+    loop {
+      let tables = self.tables.load();
+      match &**tables {
+        RuntimeNameTables::Collecting(pool) => return pool.intern(name),
+        RuntimeNameTables::Frozen(frozen) => {
+          if let Some(id) = frozen.get(name) {
+            return id;
+          }
+        }
       }
-    };
-
-    // A name interned after the snapshot was published (JS API, cache restore)
-    // is missing from it; refresh it so the lock-free view stays complete.
-    if self.frozen.load().is_some() {
-      self.publish();
+      drop(tables);
+      // A name interned after the freeze is missing from the snapshot; publish
+      // a new snapshot that includes it.
+      self.tables.rcu(|tables| match &**tables {
+        RuntimeNameTables::Frozen(frozen) if frozen.get(name).is_none() => {
+          Arc::new(RuntimeNameTables::Frozen(frozen.with_interned(name)))
+        }
+        _ => tables.clone(),
+      });
     }
-
-    id
   }
 
   /// Looks up the id of an already interned name.
   pub fn get(&self, name: &str) -> Option<RuntimeNameId> {
-    if let Some(frozen) = self.frozen.load().as_ref()
-      && let Some(id) = frozen.ids.get(name)
-    {
-      return Some(*id);
+    match &**self.tables.load() {
+      RuntimeNameTables::Collecting(pool) => pool.get(name),
+      RuntimeNameTables::Frozen(frozen) => frozen.get(name),
     }
-    self.collecting.get(name).map(|id| *id)
   }
 
   /// The name of `id`.
   pub fn name(&self, id: RuntimeNameId) -> SmolStr {
-    if let Some(frozen) = self.frozen.load().as_ref()
-      && let Some(name) = frozen.names.get(id.index())
-    {
-      return name.clone();
+    match &**self.tables.load() {
+      RuntimeNameTables::Collecting(pool) => pool.name(id),
+      RuntimeNameTables::Frozen(frozen) => frozen.name(id),
     }
-    self
-      .collecting
-      .iter()
-      .find_map(|entry| (*entry.value() == id).then(|| entry.key().clone()))
-      .unwrap_or_default()
-  }
-
-  /// How many runtime names have been interned so far.
-  pub fn len(&self) -> usize {
-    self.collecting.len()
-  }
-
-  pub fn is_empty(&self) -> bool {
-    self.collecting.is_empty()
   }
 
   /// Starts a new collection phase for the build that is starting.
   pub fn begin_collection(&self) {
-    self.frozen.store(None);
+    self.tables.rcu(|tables| match &**tables {
+      RuntimeNameTables::Collecting(_) => tables.clone(),
+      RuntimeNameTables::Frozen(frozen) => {
+        Arc::new(RuntimeNameTables::Collecting(RuntimeNamePool::thaw(frozen)))
+      }
+    });
   }
 
-  /// Ends the collection phase and publishes the lock-free snapshot used by the
-  /// consumption phase.
+  /// Ends the collection phase and publishes the snapshot the consumption
+  /// phase reads from.
   pub fn freeze(&self) {
-    self.publish();
-  }
-
-  fn publish(&self) {
-    self
-      .frozen
-      .rcu(|_| Some(Arc::new(FrozenRuntimeNames::collect(&self.collecting))));
+    self.tables.rcu(|tables| match &**tables {
+      RuntimeNameTables::Frozen(_) => tables.clone(),
+      RuntimeNameTables::Collecting(pool) => Arc::new(RuntimeNameTables::Frozen(pool.freeze())),
+    });
   }
 
   /// The ids set in `bits`, together with their names, ordered by name.
   fn named_ids(&self, bits: &TinyBitSet) -> SmallVec<[(SmolStr, RuntimeNameId); 4]> {
+    let tables = self.tables.load();
     let mut named: SmallVec<[(SmolStr, RuntimeNameId); 4]> = bits
       .iter()
       .map(|index| {
         let id = RuntimeNameId::from_index(index);
-        (self.name(id), id)
+        let name = match &**tables {
+          RuntimeNameTables::Collecting(pool) => pool.name(id),
+          RuntimeNameTables::Frozen(frozen) => frozen.name(id),
+        };
+        (name, id)
       })
       .collect();
     if named.len() > 1 {
@@ -242,10 +323,10 @@ impl RuntimeNamePool {
 #[derive(Debug, Clone)]
 #[cfg_attr(allocative, derive(rspack_allocative::Allocative))]
 pub struct RuntimeSpec {
-  /// The pool the ids in `bits` belong to. Empty specs carry no pool because
-  /// they never need to resolve a name.
+  /// The runtime names the ids in `bits` belong to. Empty specs carry none
+  /// because they never need to resolve a name.
   #[cfg_attr(allocative, allocative(skip))]
-  pool: Option<Arc<RuntimeNamePool>>,
+  runtime_names: Option<Arc<RuntimeNames>>,
   bits: TinyBitSet,
   /// Lazily built canonical key: the runtime names sorted by name and joined
   /// with `_`. Only needed when a spec is used as an external key (module
@@ -257,7 +338,7 @@ pub struct RuntimeSpec {
 impl Default for RuntimeSpec {
   fn default() -> Self {
     Self {
-      pool: None,
+      runtime_names: None,
       bits: TinyBitSet::default(),
       key: OnceCell::new(),
     }
@@ -313,51 +394,51 @@ impl RspackHash for RuntimeSpec {
 }
 
 impl RuntimeSpec {
-  pub fn from_name(pool: &Arc<RuntimeNamePool>, name: &str) -> Self {
-    Self::from_id(pool, pool.intern(name))
+  pub fn from_name(runtime_names: &Arc<RuntimeNames>, name: &str) -> Self {
+    Self::from_id(runtime_names, runtime_names.intern(name))
   }
 
   pub fn from_names<'a>(
-    pool: &Arc<RuntimeNamePool>,
+    runtime_names: &Arc<RuntimeNames>,
     names: impl IntoIterator<Item = &'a str>,
   ) -> Self {
     let mut bits = TinyBitSet::default();
     for name in names {
-      bits.insert(pool.intern(name).index());
+      bits.insert(runtime_names.intern(name).index());
     }
-    Self::from_bits(pool.clone(), bits)
+    Self::from_bits(runtime_names.clone(), bits)
   }
 
-  pub fn from_id(pool: &Arc<RuntimeNamePool>, id: RuntimeNameId) -> Self {
+  pub fn from_id(runtime_names: &Arc<RuntimeNames>, id: RuntimeNameId) -> Self {
     let mut bits = TinyBitSet::default();
     bits.insert(id.index());
-    Self::from_bits(pool.clone(), bits)
+    Self::from_bits(runtime_names.clone(), bits)
   }
 
   pub fn from_ids(
-    pool: &Arc<RuntimeNamePool>,
+    runtime_names: &Arc<RuntimeNames>,
     ids: impl IntoIterator<Item = RuntimeNameId>,
   ) -> Self {
     let mut bits = TinyBitSet::default();
     for id in ids {
       bits.insert(id.index());
     }
-    Self::from_bits(pool.clone(), bits)
+    Self::from_bits(runtime_names.clone(), bits)
   }
 
-  fn from_bits(pool: Arc<RuntimeNamePool>, bits: TinyBitSet) -> Self {
-    let pool = (!bits.is_empty()).then_some(pool);
+  fn from_bits(runtime_names: Arc<RuntimeNames>, bits: TinyBitSet) -> Self {
+    let runtime_names = (!bits.is_empty()).then_some(runtime_names);
     Self {
-      pool,
+      runtime_names,
       bits,
       key: OnceCell::new(),
     }
   }
 
-  fn from_optional_pool(pool: Option<Arc<RuntimeNamePool>>, bits: TinyBitSet) -> Self {
-    let pool = if bits.is_empty() { None } else { pool };
+  fn from_optional_names(runtime_names: Option<Arc<RuntimeNames>>, bits: TinyBitSet) -> Self {
+    let runtime_names = if bits.is_empty() { None } else { runtime_names };
     Self {
-      pool,
+      runtime_names,
       bits,
       key: OnceCell::new(),
     }
@@ -365,18 +446,18 @@ impl RuntimeSpec {
 
   pub fn from_runtimes<'a>(runtimes: impl IntoIterator<Item = &'a RuntimeSpec>) -> Self {
     let mut bits = TinyBitSet::default();
-    let mut pool = None;
+    let mut runtime_names = None;
     for runtime in runtimes {
-      if pool.is_none() {
-        pool = runtime.pool.clone();
+      if runtime_names.is_none() {
+        runtime_names = runtime.runtime_names.clone();
       }
       bits = bits.union(&runtime.bits);
     }
-    Self::from_optional_pool(pool, bits)
+    Self::from_optional_names(runtime_names, bits)
   }
 
   pub fn from_entry(
-    pool: &Arc<RuntimeNamePool>,
+    runtime_names: &Arc<RuntimeNames>,
     entry: &str,
     runtime: Option<&EntryRuntime>,
   ) -> Self {
@@ -384,24 +465,27 @@ impl RuntimeSpec {
       Some(EntryRuntime::String(s)) if !s.is_empty() => s.as_str(),
       _ => entry,
     };
-    Self::from_name(pool, name)
+    Self::from_name(runtime_names, name)
   }
 
-  pub fn from_entry_options(pool: &Arc<RuntimeNamePool>, options: &EntryOptions) -> Option<Self> {
+  pub fn from_entry_options(
+    runtime_names: &Arc<RuntimeNames>,
+    options: &EntryOptions,
+  ) -> Option<Self> {
     let name = match &options.runtime {
       Some(EntryRuntime::String(s)) if !s.is_empty() => Some(s.as_str()),
       _ => options.name.as_deref(),
     };
-    name.map(|name| Self::from_name(pool, name))
+    name.map(|name| Self::from_name(runtime_names, name))
   }
 
   pub fn bits(&self) -> &TinyBitSet {
     &self.bits
   }
 
-  /// The pool this spec resolves its ids through, if it is not empty.
-  pub fn pool(&self) -> Option<&Arc<RuntimeNamePool>> {
-    self.pool.as_ref()
+  /// The runtime names this spec resolves its ids through, if it is not empty.
+  pub fn runtime_names(&self) -> Option<&Arc<RuntimeNames>> {
+    self.runtime_names.as_ref()
   }
 
   /// The ids of this spec, ordered by id.
@@ -416,9 +500,9 @@ impl RuntimeSpec {
   /// The ids of this spec, ordered by runtime name.
   pub fn sorted_ids(&self) -> impl Iterator<Item = RuntimeNameId> + '_ {
     let ids: SmallVec<[RuntimeNameId; 4]> = self
-      .pool
+      .runtime_names
       .as_deref()
-      .map(|pool| pool.sorted_ids(&self.bits))
+      .map(|runtime_names| runtime_names.sorted_ids(&self.bits))
       .unwrap_or_default();
     ids.into_iter()
   }
@@ -433,9 +517,9 @@ impl RuntimeSpec {
 
   pub fn contains(&self, name: &str) -> bool {
     self
-      .pool
+      .runtime_names
       .as_deref()
-      .and_then(|pool| pool.get(name))
+      .and_then(|runtime_names| runtime_names.get(name))
       .is_some_and(|id| self.bits.contains(id.index()))
   }
 
@@ -446,10 +530,10 @@ impl RuntimeSpec {
   /// The runtime names of this spec, ordered by name.
   pub fn iter(&self) -> impl Iterator<Item = SmolStr> + '_ {
     let names: SmallVec<[SmolStr; 4]> = self
-      .pool
+      .runtime_names
       .as_deref()
-      .map(|pool| {
-        pool
+      .map(|runtime_names| {
+        runtime_names
           .named_ids(&self.bits)
           .into_iter()
           .map(|(name, _)| name)
@@ -464,8 +548,8 @@ impl RuntimeSpec {
       return;
     }
     self.assert_compatible(other);
-    if self.pool.is_none() {
-      self.pool = other.pool.clone();
+    if self.runtime_names.is_none() {
+      self.runtime_names = other.runtime_names.clone();
     }
     let len = self.bits.len();
     self.bits = self.bits.union(&other.bits);
@@ -476,30 +560,39 @@ impl RuntimeSpec {
 
   pub fn union(&self, other: &Self) -> Self {
     self.assert_compatible(other);
-    let pool = self.pool.clone().or_else(|| other.pool.clone());
-    Self::from_optional_pool(pool, self.bits.union(&other.bits))
+    let runtime_names = self
+      .runtime_names
+      .clone()
+      .or_else(|| other.runtime_names.clone());
+    Self::from_optional_names(runtime_names, self.bits.union(&other.bits))
   }
 
   fn assert_compatible(&self, other: &Self) {
     debug_assert!(
-      match (&self.pool, &other.pool) {
+      match (&self.runtime_names, &other.runtime_names) {
         (Some(a), Some(b)) => Arc::ptr_eq(a, b),
         _ => true,
       },
-      "cannot merge runtime specs from different pools"
+      "cannot merge runtime specs from different compilers"
     );
   }
 
   pub fn intersect(&self, other: &Self) -> Self {
     self.assert_compatible(other);
-    let pool = self.pool.clone().or_else(|| other.pool.clone());
-    Self::from_optional_pool(pool, self.bits.intersect(&other.bits))
+    let runtime_names = self
+      .runtime_names
+      .clone()
+      .or_else(|| other.runtime_names.clone());
+    Self::from_optional_names(runtime_names, self.bits.intersect(&other.bits))
   }
 
   pub fn difference(&self, other: &Self) -> Self {
     self.assert_compatible(other);
-    let pool = self.pool.clone().or_else(|| other.pool.clone());
-    Self::from_optional_pool(pool, self.bits.difference(&other.bits))
+    let runtime_names = self
+      .runtime_names
+      .clone()
+      .or_else(|| other.runtime_names.clone());
+    Self::from_optional_names(runtime_names, self.bits.difference(&other.bits))
   }
 
   pub fn subtract(&self, other: &Self) -> Self {
@@ -523,18 +616,20 @@ impl RuntimeSpec {
   }
 
   fn key(&self) -> &RuntimeKey {
-    self.key.get_or_init(|| match self.pool.as_deref() {
-      Some(pool) => pool.key_of_bits(&self.bits),
-      None => RuntimeKey::default(),
-    })
+    self
+      .key
+      .get_or_init(|| match self.runtime_names.as_deref() {
+        Some(runtime_names) => runtime_names.key_of_bits(&self.bits),
+        None => RuntimeKey::default(),
+      })
   }
 }
 
 /// The on-disk representation of a [`RuntimeSpec`] is its runtime names, sorted.
 ///
 /// Names (not bit indices) are persisted so cache entries stay valid when a
-/// compiler's pool has assigned different ids in another process. The pool is
-/// read from the cacheable context, which is the one the current compiler
+/// compiler has assigned different ids in another process. The runtime names
+/// are read from the cacheable context, which is the one the current compiler
 /// registered.
 impl CustomConverter for RuntimeSpec {
   type Target = Vec<String>;
@@ -544,9 +639,9 @@ impl CustomConverter for RuntimeSpec {
   }
 
   fn deserialize(data: Self::Target, guard: &ContextGuard) -> CacheableResult<Self> {
-    let pool = crate::cache::runtime_name_pool_of(guard).ok_or(CacheableError::NoContext)?;
+    let runtime_names = crate::cache::runtime_names_of(guard).ok_or(CacheableError::NoContext)?;
     Ok(RuntimeSpec::from_names(
-      pool,
+      runtime_names,
       data.iter().map(String::as_str),
     ))
   }
@@ -617,13 +712,13 @@ pub fn filter_runtime(
       let mut some = false;
       let mut every = true;
       let mut result = TinyBitSet::default();
-      let pool = runtime
-        .pool
+      let runtime_names = runtime
+        .runtime_names
         .clone()
-        .expect("a non-empty runtime spec has a pool");
+        .expect("a non-empty runtime spec has runtime names");
 
       for id in runtime.ids() {
-        let cur = RuntimeSpec::from_id(&pool, id);
+        let cur = RuntimeSpec::from_id(&runtime_names, id);
         let v = filter(Some(&cur));
         if v {
           some = true;
@@ -638,7 +733,7 @@ pub fn filter_runtime(
       } else if every {
         RuntimeCondition::Boolean(true)
       } else {
-        RuntimeCondition::Spec(RuntimeSpec::from_bits(pool, result))
+        RuntimeCondition::Spec(RuntimeSpec::from_bits(runtime_names, result))
       }
     }
   }
@@ -874,10 +969,10 @@ mod tests {
 
   #[test]
   fn runtime_names_are_ordered_by_name() {
-    let pool = Arc::new(RuntimeNamePool::new());
+    let runtime_names = Arc::new(RuntimeNames::new());
     // Intern the names out of alphabetical order: iteration must not depend on
-    // the order the pool handed out ids.
-    let spec = RuntimeSpec::from_names(&pool, ["runtime_c", "runtime_a", "runtime_b"]);
+    // the order the names were interned in.
+    let spec = RuntimeSpec::from_names(&runtime_names, ["runtime_c", "runtime_a", "runtime_b"]);
 
     let names: Vec<SmolStr> = spec.iter().collect();
     assert_eq!(
@@ -891,49 +986,67 @@ mod tests {
       sorted_ids,
       names
         .iter()
-        .map(|name| pool.get(name).expect("interned"))
+        .map(|name| runtime_names.get(name).expect("interned"))
         .collect::<Vec<_>>()
     );
   }
 
   #[test]
-  fn frozen_pool_serves_reads_and_late_interns() {
-    let pool = Arc::new(RuntimeNamePool::new());
-    let spec = RuntimeSpec::from_names(&pool, ["b", "a"]);
-    pool.freeze();
+  fn phases_switch_between_pool_and_frozen_names() {
+    let runtime_names = Arc::new(RuntimeNames::new());
+    let spec = RuntimeSpec::from_names(&runtime_names, ["b", "a"]);
+    assert!(matches!(
+      &**runtime_names.tables.load(),
+      RuntimeNameTables::Collecting(_)
+    ));
+
+    runtime_names.freeze();
+    assert!(matches!(
+      &**runtime_names.tables.load(),
+      RuntimeNameTables::Frozen(_)
+    ));
     assert_eq!(spec.as_str(), "a_b");
     assert!(spec.contains("a"));
     assert!(!spec.contains("c"));
-    assert_eq!(pool.name(pool.intern("a")), "a");
+    assert_eq!(runtime_names.name(runtime_names.intern("a")), "a");
 
-    // Interning after the freeze still works and keeps the snapshot complete.
-    let other = RuntimeSpec::from_names(&pool, ["c"]);
+    // A name interned after the freeze publishes a new snapshot.
+    let other = RuntimeSpec::from_names(&runtime_names, ["c"]);
     assert_eq!(other.as_str(), "c");
-    assert_eq!(pool.get("c"), Some(pool.intern("c")));
+    assert_eq!(runtime_names.get("c"), Some(runtime_names.intern("c")));
+    assert!(matches!(
+      &**runtime_names.tables.load(),
+      RuntimeNameTables::Frozen(_)
+    ));
 
-    // A new collection phase drops the snapshot but keeps ids stable.
-    pool.begin_collection();
-    assert_eq!(pool.name(pool.intern("a")), "a");
+    // A new collection phase thaws the snapshot back into a pool but keeps ids
+    // stable.
+    runtime_names.begin_collection();
+    assert!(matches!(
+      &**runtime_names.tables.load(),
+      RuntimeNameTables::Collecting(_)
+    ));
+    assert_eq!(runtime_names.name(runtime_names.intern("a")), "a");
     assert_eq!(spec.as_str(), "a_b");
   }
 
   #[test]
-  fn cacheable_roundtrip_interns_into_the_context_pool() {
-    let pool = Arc::new(RuntimeNamePool::new());
-    let spec = RuntimeSpec::from_names(&pool, ["b", "a"]);
+  fn cacheable_roundtrip_interns_into_the_context_names() {
+    let runtime_names = Arc::new(RuntimeNames::new());
+    let spec = RuntimeSpec::from_names(&runtime_names, ["b", "a"]);
 
-    let codec = crate::cache::CacheCodec::new(None, Some(pool.clone()));
+    let codec = crate::cache::CacheCodec::new(None, Some(runtime_names.clone()));
     let bytes = codec.encode(&spec).expect("encode");
     let restored: RuntimeSpec = codec.decode(&bytes).expect("decode");
     assert_eq!(restored, spec);
     assert_eq!(restored.as_str(), "a_b");
     assert!(
       restored
-        .pool()
-        .is_some_and(|other| Arc::ptr_eq(other, &pool))
+        .runtime_names()
+        .is_some_and(|other| Arc::ptr_eq(other, &runtime_names))
     );
 
-    // Without a pool in the context the runtime names cannot be interned.
+    // Without runtime names in the context the names cannot be interned.
     let codec = crate::cache::CacheCodec::new(None, None);
     assert!(codec.decode::<RuntimeSpec>(&bytes).is_err());
   }

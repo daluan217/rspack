@@ -146,11 +146,11 @@ impl ModuleGraphConnection {
         };
         let runtime_spec = runtime.map(|r| match r {
           napi::Either::A(name) => {
-            rspack_core::RuntimeSpec::from_name(&compilation.runtime_name_pool, &name)
+            rspack_core::RuntimeSpec::from_name(&compilation.runtime_names, &name)
           }
           napi::Either::B(names) => {
             rspack_core::RuntimeSpec::from_names(
-              &compilation.runtime_name_pool,
+              &compilation.runtime_names,
               names.iter().map(String::as_str),
             )
           }

@@ -109,13 +109,13 @@ impl CodeGenerationResults {
   )]
   pub fn get(&self, module: ModuleObjectRef, runtime: JsRuntimeSpec) -> napi::Result<Reflector> {
     self.with_ref(|code_generation_results| {
-      let pool = code_generation_results.runtime_name_pool();
+      let runtime_names = code_generation_results.runtime_names();
       let rt: Option<rspack_core::RuntimeSpec> = runtime.map(|val| match val {
-        Either::A(name) => {
-          pool.map_or_default(|pool| rspack_core::RuntimeSpec::from_name(pool, &name))
-        }
-        Either::B(names) => pool.map_or_default(|pool| {
-          rspack_core::RuntimeSpec::from_names(pool, names.iter().map(String::as_str))
+        Either::A(name) => runtime_names.map_or_default(|runtime_names| {
+          rspack_core::RuntimeSpec::from_name(runtime_names, &name)
+        }),
+        Either::B(names) => runtime_names.map_or_default(|runtime_names| {
+          rspack_core::RuntimeSpec::from_names(runtime_names, names.iter().map(String::as_str))
         }),
       });
 

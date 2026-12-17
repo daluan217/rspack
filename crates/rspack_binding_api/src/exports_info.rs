@@ -56,11 +56,10 @@ impl JsExportsInfo {
     let exports_info = self.exports_info;
     self.with_compilation(|compilation| {
       let runtime: Option<RuntimeSpec> = js_runtime.map(|js_rt| match js_rt {
-        Either::A(name) => RuntimeSpec::from_name(&compilation.runtime_name_pool, &name),
-        Either::B(names) => RuntimeSpec::from_names(
-          &compilation.runtime_name_pool,
-          names.iter().map(String::as_str),
-        ),
+        Either::A(name) => RuntimeSpec::from_name(&compilation.runtime_names, &name),
+        Either::B(names) => {
+          RuntimeSpec::from_names(&compilation.runtime_names, names.iter().map(String::as_str))
+        }
       });
       Ok(
         exports_info
@@ -75,11 +74,10 @@ impl JsExportsInfo {
     let exports_info = self.exports_info;
     self.with_compilation(|compilation| {
       let runtime: Option<RuntimeSpec> = js_runtime.map(|js_rt| match js_rt {
-        Either::A(name) => RuntimeSpec::from_name(&compilation.runtime_name_pool, &name),
-        Either::B(names) => RuntimeSpec::from_names(
-          &compilation.runtime_name_pool,
-          names.iter().map(String::as_str),
-        ),
+        Either::A(name) => RuntimeSpec::from_name(&compilation.runtime_names, &name),
+        Either::B(names) => {
+          RuntimeSpec::from_names(&compilation.runtime_names, names.iter().map(String::as_str))
+        }
       });
       Ok(
         exports_info
@@ -98,11 +96,10 @@ impl JsExportsInfo {
         .try_write()
         .ok_or_else(exports_info_unavailable)?;
       let runtime: Option<RuntimeSpec> = js_runtime.map(|js_rt| match js_rt {
-        Either::A(name) => RuntimeSpec::from_name(&compilation.runtime_name_pool, &name),
-        Either::B(names) => RuntimeSpec::from_names(
-          &compilation.runtime_name_pool,
-          names.iter().map(String::as_str),
-        ),
+        Either::A(name) => RuntimeSpec::from_name(&compilation.runtime_names, &name),
+        Either::B(names) => {
+          RuntimeSpec::from_names(&compilation.runtime_names, names.iter().map(String::as_str))
+        }
       });
       Ok(
         exports_info
@@ -124,11 +121,10 @@ impl JsExportsInfo {
     let exports_info = self.exports_info;
     self.with_compilation(|compilation| {
       let runtime: Option<RuntimeSpec> = js_runtime.map(|js_rt| match js_rt {
-        Either::A(name) => RuntimeSpec::from_name(&compilation.runtime_name_pool, &name),
-        Either::B(names) => RuntimeSpec::from_names(
-          &compilation.runtime_name_pool,
-          names.iter().map(String::as_str),
-        ),
+        Either::A(name) => RuntimeSpec::from_name(&compilation.runtime_names, &name),
+        Either::B(names) => {
+          RuntimeSpec::from_names(&compilation.runtime_names, names.iter().map(String::as_str))
+        }
       });
       let names = match js_name {
         Either::A(s) => vec![Atom::from(s)],

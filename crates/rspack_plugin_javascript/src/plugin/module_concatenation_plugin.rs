@@ -1129,7 +1129,7 @@ impl ModuleConcatenationPlugin {
               format!(
                 "{} : {}",
                 name,
-                export_info.get_used_info(&compilation.runtime_name_pool)
+                export_info.get_used_info(&compilation.runtime_names)
               )
             });
           }
@@ -1167,7 +1167,7 @@ impl ModuleConcatenationPlugin {
                 "{} : {} and {}",
                 name,
                 export_info.get_provided_info(),
-                export_info.get_used_info(&compilation.runtime_name_pool),
+                export_info.get_used_info(&compilation.runtime_names),
               )
             });
           }
@@ -2020,7 +2020,7 @@ async fn create_concatenated_module(
         file_system_info: compilation.file_system_info.clone(),
         fs: compilation.input_filesystem.clone(),
         runtime_template: compilation.runtime_template.create_module_code_template(),
-        runtime_name_pool: compilation.runtime_name_pool.clone(),
+        runtime_names: compilation.runtime_names.clone(),
       }),
       Some(compilation),
     )

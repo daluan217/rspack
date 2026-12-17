@@ -5,13 +5,13 @@ use std::{
 
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
-use rspack_core::{Cache, CompilerOptions, InfrastructureLogSink, RuntimeNamePool, create_cache};
+use rspack_core::{Cache, CompilerOptions, InfrastructureLogSink, RuntimeNames, create_cache};
 use rspack_fs::{NativeFileSystem, ReadableFileSystem};
 
 /// One shared cache, initialized from the first compiler that uses it.
 #[napi]
 pub struct JsCache {
-  cache: OnceLock<(Arc<Cache>, Arc<RuntimeNamePool>)>,
+  cache: OnceLock<(Arc<Cache>, Arc<RuntimeNames>)>,
   build_start: Instant,
 }
 
@@ -21,18 +21,18 @@ impl JsCache {
     options: &CompilerOptions,
     input_filesystem: Arc<dyn ReadableFileSystem>,
     infrastructure_log_sink: Arc<dyn InfrastructureLogSink>,
-  ) -> (Arc<Cache>, Arc<RuntimeNamePool>) {
-    let (cache, runtime_name_pool) = self.cache.get_or_init(|| {
-      let runtime_name_pool = Arc::new(RuntimeNamePool::default());
+  ) -> (Arc<Cache>, Arc<RuntimeNames>) {
+    let (cache, runtime_names) = self.cache.get_or_init(|| {
+      let runtime_names = Arc::new(RuntimeNames::default());
       let cache = Arc::new(create_cache(
         options,
         input_filesystem,
         infrastructure_log_sink,
-        runtime_name_pool.clone(),
+        runtime_names.clone(),
       ));
-      (cache, runtime_name_pool)
+      (cache, runtime_names)
     });
-    (cache.clone(), runtime_name_pool.clone())
+    (cache.clone(), runtime_names.clone())
   }
 }
 

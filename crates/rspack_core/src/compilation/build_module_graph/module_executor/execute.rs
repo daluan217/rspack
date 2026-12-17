@@ -308,7 +308,7 @@ impl Task<ExecutorTaskContext> for ExecuteTask {
       let name = name.to_string();
       chunk.set_id(name);
     }
-    let runtime: RuntimeSpec = RuntimeSpec::from_name(&compilation.runtime_name_pool, "build time");
+    let runtime: RuntimeSpec = RuntimeSpec::from_name(&compilation.runtime_names, "build time");
 
     chunk.set_runtime(runtime.clone());
 

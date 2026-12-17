@@ -55,7 +55,7 @@ async fn optimize_dependencies(
     .iter()
     .map(|(name, entry_data)| {
       get_entry_runtime(
-        &compilation.runtime_name_pool,
+        &compilation.runtime_names,
         name,
         &entry_data.options,
         entries,

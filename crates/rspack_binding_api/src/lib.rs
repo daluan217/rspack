@@ -416,7 +416,7 @@ impl JsCompiler {
             format!("Failed to create writable filesystem: {e}")
           })?),
         };
-      let (cache, runtime_name_pool) = cache.get_or_initialize(
+      let (cache, runtime_names) = cache.get_or_initialize(
         &compiler_options,
         input_file_system.clone(),
         infrastructure_log_sink,
@@ -435,7 +435,7 @@ impl JsCompiler {
         Some(compiler_context.clone()),
         platform,
         cache,
-        runtime_name_pool,
+        runtime_names,
       );
 
       Ok(Self {

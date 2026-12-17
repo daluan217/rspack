@@ -453,7 +453,7 @@ async fn finish_modules(
       ..
     } = entry;
     let runtime = get_entry_runtime(
-      &compilation.runtime_name_pool,
+      &compilation.runtime_names,
       entry_name,
       options,
       &compilation.entries,

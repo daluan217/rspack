@@ -92,11 +92,9 @@ impl JsModuleGraph {
   ) -> napi::Result<Option<Either<bool, Vec<JsString<'a>>>>> {
     self.with_ref(|compilation, _| {
       let runtime = match js_runtime {
-        Either::A(name) => {
-          rspack_core::RuntimeSpec::from_name(&compilation.runtime_name_pool, &name)
-        }
+        Either::A(name) => rspack_core::RuntimeSpec::from_name(&compilation.runtime_names, &name),
         Either::B(names) => rspack_core::RuntimeSpec::from_names(
-          &compilation.runtime_name_pool,
+          &compilation.runtime_names,
           names.iter().map(String::as_str),
         ),
       };

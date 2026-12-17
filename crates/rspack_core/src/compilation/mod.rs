@@ -81,7 +81,7 @@ use crate::{
   ImportVarMap, ImportedByDeferModulesArtifact, LoaderBuildDependenciesCache, ModuleFactory,
   ModuleGraph, ModuleGraphCacheArtifact, ModuleIdentifier, ModuleIdsArtifact, ModuleStaticCache,
   PathData, ProcessRuntimeRequirementsCacheArtifact, ReferencedExport, ResolverFactory,
-  RuntimeGlobals, RuntimeKeyMap, RuntimeMode, RuntimeModule, RuntimeNamePool,
+  RuntimeGlobals, RuntimeKeyMap, RuntimeMode, RuntimeModule, RuntimeNames,
   RuntimeProxyMetadataArtifact, RuntimeSpec, RuntimeSpecMap, RuntimeTemplate, SharedPluginDriver,
   SideEffectsOptimizeArtifact, SideEffectsStateArtifact, SourceType, StealCell, ValueCacheVersions,
   cache::{CacheFacade, CompilerCache, LoaderCache, namespace},
@@ -318,12 +318,12 @@ pub struct Compilation {
   /// Rebuilds use incremental invalidation instead of restoring module build results.
   pub is_rebuild: bool,
   pub compiler_context: Arc<CompilerContext>,
-  /// The runtime name interner shared with the compiler.
+  /// The runtime names shared with the compiler.
   ///
   /// Every [`RuntimeSpec`] of this compilation resolves its ids through this
-  /// pool; it outlives the compilation so incremental artifacts keep their
+  /// handle; it outlives the compilation so incremental artifacts keep their
   /// meaning across rebuilds.
-  pub runtime_name_pool: Arc<RuntimeNamePool>,
+  pub runtime_names: Arc<RuntimeNames>,
 }
 
 impl Compilation {
@@ -360,7 +360,7 @@ impl Compilation {
     output_filesystem: Arc<dyn WritableFileSystem>,
     is_rebuild: bool,
     compiler_context: Arc<CompilerContext>,
-    runtime_name_pool: Arc<RuntimeNamePool>,
+    runtime_names: Arc<RuntimeNames>,
   ) -> Self {
     let file_system_info = FileSystemInfo::new(
       input_filesystem.clone(),
@@ -462,7 +462,7 @@ impl Compilation {
       output_filesystem,
       is_rebuild,
       compiler_context,
-      runtime_name_pool,
+      runtime_names,
     }
   }
 

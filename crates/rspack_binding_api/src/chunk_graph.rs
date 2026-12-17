@@ -202,11 +202,10 @@ impl ChunkGraph {
   ) -> napi::Result<Option<String>> {
     self.with_compilation(|compilation| {
       let Some(runtime) = js_runtime.map(|js_runtime| match js_runtime {
-        Either::A(name) => RuntimeSpec::from_name(&compilation.runtime_name_pool, &name),
-        Either::B(names) => RuntimeSpec::from_names(
-          &compilation.runtime_name_pool,
-          names.iter().map(String::as_str),
-        ),
+        Either::A(name) => RuntimeSpec::from_name(&compilation.runtime_names, &name),
+        Either::B(names) => {
+          RuntimeSpec::from_names(&compilation.runtime_names, names.iter().map(String::as_str))
+        }
       }) else {
         return Ok(None);
       };

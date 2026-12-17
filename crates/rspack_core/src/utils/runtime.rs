@@ -3,10 +3,10 @@ use std::sync::Arc;
 use rspack_util::fx_hash::FxIndexMap;
 use rustc_hash::FxHashSet as HashSet;
 
-use crate::{EntryData, EntryOptions, RuntimeNamePool, RuntimeSpec};
+use crate::{EntryData, EntryOptions, RuntimeNames, RuntimeSpec};
 
 pub fn get_entry_runtime(
-  runtime_name_pool: &Arc<RuntimeNamePool>,
+  runtime_names: &Arc<RuntimeNames>,
   name: &str,
   options: &EntryOptions,
   entries: &FxIndexMap<String, EntryData>,
@@ -33,7 +33,7 @@ pub fn get_entry_runtime(
         }
       } else {
         result.extend(&RuntimeSpec::from_entry(
-          runtime_name_pool,
+          runtime_names,
           &name,
           options.runtime.as_ref(),
         ));
@@ -41,6 +41,6 @@ pub fn get_entry_runtime(
     }
     result
   } else {
-    RuntimeSpec::from_entry(runtime_name_pool, name, options.runtime.as_ref())
+    RuntimeSpec::from_entry(runtime_names, name, options.runtime.as_ref())
   }
 }

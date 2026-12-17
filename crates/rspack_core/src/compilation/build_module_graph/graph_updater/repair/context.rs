@@ -72,7 +72,7 @@ impl TaskContext {
           .create_module_code_template(),
         plugin_driver: compilation.plugin_driver.clone(),
         fs: compilation.input_filesystem.clone(),
-        runtime_name_pool: compilation.runtime_name_pool.clone(),
+        runtime_names: compilation.runtime_names.clone(),
       }),
       buildtime_plugin_driver: compilation.buildtime_plugin_driver.clone(),
       platform: compilation.platform.clone(),
@@ -120,7 +120,7 @@ impl TaskContext {
       self.output_fs.clone(),
       false,
       compiler_context,
-      self.build_context.runtime_name_pool.clone(),
+      self.build_context.runtime_names.clone(),
     );
     compilation.runtime_template =
       RuntimeTemplate::for_module_execution(self.build_context.compiler_options.clone());

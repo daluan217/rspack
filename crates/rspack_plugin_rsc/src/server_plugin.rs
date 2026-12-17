@@ -392,7 +392,7 @@ impl RscServerPlugin {
           Arc::<str>::from(name.as_str()),
           ServerEntryGraph {
             runtime: get_entry_runtime(
-              &compilation.runtime_name_pool,
+              &compilation.runtime_names,
               name,
               &entry.options,
               &compilation.entries,

@@ -1071,14 +1071,14 @@ impl ModuleCodeTemplate {
       RuntimeCondition::Boolean(v) => return v.to_string(),
       RuntimeCondition::Spec(spec) => spec,
     };
-    let pool = runtime_condition.pool();
+    let runtime_names = runtime_condition.runtime_names();
 
     let mut positive_runtime_ids = HashSet::default();
     for_each_runtime(
       Some(runtime_condition),
       |runtime| {
-        if let (Some(id), Some(pool)) = (runtime, pool)
-          && let Some(runtime_id) = chunk_graph.get_runtime_id(pool.name(id).as_str())
+        if let (Some(id), Some(runtime_names)) = (runtime, runtime_names)
+          && let Some(runtime_id) = chunk_graph.get_runtime_id(runtime_names.name(id).as_str())
         {
           positive_runtime_ids.insert(runtime_id);
         }
@@ -1087,13 +1087,15 @@ impl ModuleCodeTemplate {
     );
 
     let negative_runtime = subtract_runtime(runtime, Some(runtime_condition));
-    let negative_pool = negative_runtime.as_ref().and_then(|spec| spec.pool());
+    let negative_runtime_names = negative_runtime
+      .as_ref()
+      .and_then(|spec| spec.runtime_names());
     let mut negative_runtime_ids = HashSet::default();
     for_each_runtime(
       negative_runtime.as_ref(),
       |runtime| {
-        if let (Some(id), Some(pool)) = (runtime, negative_pool)
-          && let Some(runtime_id) = chunk_graph.get_runtime_id(pool.name(id).as_str())
+        if let (Some(id), Some(runtime_names)) = (runtime, negative_runtime_names)
+          && let Some(runtime_id) = chunk_graph.get_runtime_id(runtime_names.name(id).as_str())
         {
           negative_runtime_ids.insert(runtime_id);
         }
