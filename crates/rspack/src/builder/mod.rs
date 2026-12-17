@@ -57,9 +57,9 @@ use rspack_core::{
   ModuleOptions, ModuleRule, ModuleRuleEffect, ModuleRuleMatcher, ModuleType, NodeDirnameOption,
   NodeFilenameOption, NodeGlobalOption, NodeOption, Optimization, OutputOptions, ParseOption,
   ParserOptions, ParserOptionsMap, PathInfo, PathMatcher, PrintlnInfrastructureLogSink, PublicPath,
-  Resolve, ResolverFactory, RuleSetCondition, RuleSetLogicalConditions, RuntimeNames,
-  SideEffectOption, SnapshotOptions, SnapshotStrategyOptions, StatsOptions, TrustedTypes,
-  UsedExportsOption, WasmLoading, WasmLoadingType, create_cache, incremental::IncrementalOptions,
+  Resolve, ResolverFactory, RuleSetCondition, RuleSetLogicalConditions, SideEffectOption,
+  SnapshotOptions, SnapshotStrategyOptions, StatsOptions, TrustedTypes, UsedExportsOption,
+  WasmLoading, WasmLoadingType, create_cache, incremental::IncrementalOptions,
   runtime_mode::RuntimeMode,
 };
 use rspack_error::{Error, Result};
@@ -484,12 +484,10 @@ impl CompilerBuilder {
     ));
 
     let compiler_context = CURRENT_COMPILER_CONTEXT.try_with(|v| v.clone()).ok();
-    let runtime_names = Arc::new(RuntimeNames::default());
     let cache = Arc::new(create_cache(
       &compiler_options,
       input_filesystem.clone(),
       Arc::new(PrintlnInfrastructureLogSink),
-      runtime_names.clone(),
     ));
     if cache.is_enabled() {
       // Run after other done and failed taps that also use i32::MAX.
@@ -509,7 +507,6 @@ impl CompilerBuilder {
       compiler_context,
       Arc::new(platform),
       cache,
-      runtime_names,
     ))
   }
 }

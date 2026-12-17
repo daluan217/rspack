@@ -124,11 +124,6 @@ pub struct Compiler {
   pub platform: Arc<CompilerPlatform>,
   compiler_context: Arc<CompilerContext>,
   last_records: Option<Arc<CompilationRecords>>,
-  /// The runtime names shared with the current compilation.
-  ///
-  /// Runtime specs of incremental artifacts keep their ids across rebuilds, so
-  /// the names outlive every single [`Compilation`].
-  pub runtime_names: Arc<RuntimeNames>,
 }
 
 impl Compiler {
@@ -146,7 +141,6 @@ impl Compiler {
     compiler_context: Option<Arc<CompilerContext>>,
     platform: Arc<CompilerPlatform>,
     cache: Arc<Cache>,
-    runtime_names: Arc<RuntimeNames>,
   ) -> Self {
     #[cfg(debug_assertions)]
     {
@@ -191,7 +185,7 @@ impl Compiler {
         output_filesystem.clone(),
         false,
         compiler_context.clone(),
-        runtime_names.clone(),
+        Arc::new(RuntimeNames::default()),
       ),
       compiler_path,
       output_filesystem,
@@ -208,7 +202,6 @@ impl Compiler {
       platform,
       compiler_context,
       last_records: None,
-      runtime_names,
     }
   }
 
@@ -289,7 +282,7 @@ impl Compiler {
   #[instrument("Compiler:build",target=TRACING_BENCH_TARGET, skip_all)]
   async fn build_inner(&mut self) -> Result<()> {
     if let Some(meta_cache) = self.meta_cache()
-      && let Some(restored) = meta_cache.get::<Meta>("state", None)
+      && let Some(restored) = meta_cache.get::<Meta>("state", None, None)
       && self.compiler_context.dependency_id() == 0
     {
       self
@@ -311,6 +304,9 @@ impl Compiler {
     let compilation_logging = self.compilation.get_logging().clone();
     compilation_logging.clear();
     self.incremental_artifacts.reset();
+    // The new compilation keeps resolving the ids of the artifacts recovered
+    // from the previous one, so it inherits their runtime names.
+    let runtime_names = self.compilation.runtime_names.clone();
 
     fast_set(
       &mut self.compilation,
@@ -339,7 +335,7 @@ impl Compiler {
         self.output_filesystem.clone(),
         false,
         self.compiler_context.clone(),
-        self.runtime_names.clone(),
+        runtime_names,
       ),
     );
     self.compile().await?;
@@ -359,7 +355,7 @@ impl Compiler {
   async fn compile(&mut self) -> Result<()> {
     // A new build collects runtime names again; the consumption-phase snapshot
     // of the previous build is dropped until this one freezes it.
-    self.runtime_names.begin_collection();
+    self.compilation.runtime_names.begin_collection();
     let resolver_cache = self.compilation.resolver_cache.as_ref();
     self
       .resolver_factory

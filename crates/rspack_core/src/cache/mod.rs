@@ -42,14 +42,13 @@ pub use snapshot::{FileSystemInfo, Snapshot, SnapshotValidationResult};
 pub use statistics::{CacheCounters, CacheInfo, CacheRecord};
 pub use storage::{Cache, CompilerCache};
 
-use crate::{CompilerOptions, InfrastructureLogSink, InfrastructureLogger, RuntimeNames};
+use crate::{CompilerOptions, InfrastructureLogSink, InfrastructureLogger};
 
 /// Creates cache storage independently of a compiler's namespace.
 pub fn create_cache(
   compiler_options: &CompilerOptions,
   input_filesystem: Arc<dyn ReadableFileSystem>,
   infrastructure_log_sink: Arc<dyn InfrastructureLogSink>,
-  runtime_names: Arc<RuntimeNames>,
 ) -> Cache {
   let logger = Arc::new(InfrastructureLogger::new(
     "rspack.cache",
@@ -65,7 +64,7 @@ pub fn create_cache(
     crate::CacheOptions::Persistent(options) => options,
   };
 
-  let codec = Arc::new(CacheCodec::new(None, Some(runtime_names)));
+  let codec = Arc::new(CacheCodec::new(None));
   let file_system_info = FileSystemInfo::new(
     input_filesystem,
     logger.get_child("rspack.FileSystemInfo"),

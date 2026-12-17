@@ -142,7 +142,7 @@ pub(crate) fn create_loader_cache(
     // Ignore top-level `cache.version`; per-rule `cache.version` is part of each entry's etag.
     String::new(),
     Default::default(),
-    Arc::new(CacheCodec::new(None, None)),
+    Arc::new(CacheCodec::new(None)),
     // Omit FileSystemInfo to skip database-wide build dependency tracking.
     None,
     Arc::clone(&logger),

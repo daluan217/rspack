@@ -10,7 +10,7 @@ use super::{
   namespace,
   statistics::{CacheCounters, CacheStatistics},
 };
-use crate::{CacheOptions, InfrastructureLogger};
+use crate::{CacheOptions, InfrastructureLogger, RuntimeNames};
 
 /// Storage shared by all compiler-scoped cache views.
 #[derive(Debug)]
@@ -56,7 +56,12 @@ impl Cache {
     &self.logger
   }
 
-  pub fn get<T: CacheValueData>(&self, key: CacheKey, etag: Option<Etag>) -> Option<CacheValue<T>> {
+  pub fn get<T: CacheValueData>(
+    &self,
+    key: CacheKey,
+    etag: Option<Etag>,
+    runtime_names: Option<&Arc<RuntimeNames>>,
+  ) -> Option<CacheValue<T>> {
     let storage = &self.storage;
     if let Some(memory_cache) = &storage.memory_cache {
       match memory_cache.get(&key, etag.as_ref()) {
@@ -73,7 +78,7 @@ impl Cache {
       return None;
     };
 
-    match file_cache.restore::<T>(key.clone(), etag.clone()) {
+    match file_cache.restore::<T>(key.clone(), etag.clone(), runtime_names) {
       Some(value) => {
         if let Some(memory_cache) = &storage.memory_cache {
           memory_cache.store(key, etag, value.clone());

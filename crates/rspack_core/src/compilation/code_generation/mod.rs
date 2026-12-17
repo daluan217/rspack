@@ -243,7 +243,7 @@ async fn code_generation_modules(
               Some(etag.clone()),
             )
           }));
-          if let Some(cached) = items.get::<CodeGenerationResult>() {
+          if let Some(cached) = items.get::<CodeGenerationResult>(Some(&this.runtime_names)) {
             cache.record_reuse();
             Ok((*cached).clone())
           } else {

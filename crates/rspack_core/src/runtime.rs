@@ -109,7 +109,7 @@ impl RuntimeNameInterner {
 
   /// Starts a new collection phase from a frozen snapshot. Ids are kept, so
   /// runtime specs of incremental artifacts stay valid across rebuilds.
-  fn thaw(frozen: &FrozenRuntimeNameInterner) -> Self {
+  fn unfreeze(frozen: &FrozenRuntimeNameInterner) -> Self {
     let names = FxDashMap::with_capacity_and_hasher(frozen.names.len(), Default::default());
     for (index, name) in frozen.names.keys().enumerate() {
       names.insert(name.clone(), RuntimeNameId::from_index(index));
@@ -179,7 +179,7 @@ enum RuntimeNamePhase {
 ///   [`FrozenRuntimeNameInterner`] snapshot, so reads during codegen, hashing and
 ///   rendering are lock-free.
 ///
-/// The switch goes through an atomic pointer, so a rebuild can thaw the
+/// The switch goes through an atomic pointer, so a rebuild can unfreeze the
 /// snapshot back into the concurrent interner while specs of the previous build
 /// keep resolving their ids through the same handle. A name interned during the
 /// consumption phase (a JS API or a cache restore can introduce one) publishes a
@@ -261,7 +261,7 @@ impl RuntimeNames {
     self.phase.rcu(|phase| match &**phase {
       RuntimeNamePhase::Collecting(_) => phase.clone(),
       RuntimeNamePhase::Frozen(frozen) => Arc::new(RuntimeNamePhase::Collecting(
-        RuntimeNameInterner::thaw(frozen),
+        RuntimeNameInterner::unfreeze(frozen),
       )),
     });
   }
@@ -1023,7 +1023,7 @@ mod tests {
       RuntimeNamePhase::Frozen(_)
     ));
 
-    // A new collection phase thaws the snapshot back into the concurrent
+    // A new collection phase unfreezes the snapshot back into the concurrent
     // interner but keeps ids stable.
     runtime_names.begin_collection();
     assert!(matches!(
@@ -1039,9 +1039,9 @@ mod tests {
     let runtime_names = Arc::new(RuntimeNames::new());
     let spec = RuntimeSpec::from_names(&runtime_names, ["b", "a"]);
 
-    let codec = crate::cache::CacheCodec::new(None, Some(runtime_names.clone()));
+    let codec = crate::cache::CacheCodec::new(None);
     let bytes = codec.encode(&spec).expect("encode");
-    let restored: RuntimeSpec = codec.decode(&bytes).expect("decode");
+    let restored: RuntimeSpec = codec.decode(&bytes, Some(&runtime_names)).expect("decode");
     assert_eq!(restored, spec);
     assert_eq!(restored.as_str(), "a_b");
     assert!(
@@ -1050,8 +1050,7 @@ mod tests {
         .is_some_and(|other| Arc::ptr_eq(other, &runtime_names))
     );
 
-    // Without runtime names in the context the names cannot be interned.
-    let codec = crate::cache::CacheCodec::new(None, None);
-    assert!(codec.decode::<RuntimeSpec>(&bytes).is_err());
+    // Without runtime names the cached names cannot be interned.
+    assert!(codec.decode::<RuntimeSpec>(&bytes, None).is_err());
   }
 }

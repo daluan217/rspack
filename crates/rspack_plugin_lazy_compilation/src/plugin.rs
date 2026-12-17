@@ -180,7 +180,7 @@ async fn compilation(
     return Ok(());
   }
   if let Some(cache) = compilation.get_cache(PLUGIN_NAME)
-    && let Some(restored) = cache.get::<CachedActiveModules>(ACTIVE_MODULES_CACHE_KEY, None)
+    && let Some(restored) = cache.get::<CachedActiveModules>(ACTIVE_MODULES_CACHE_KEY, None, None)
   {
     self.active_modules.write().await.restore(restored);
     cache.record_reuse();

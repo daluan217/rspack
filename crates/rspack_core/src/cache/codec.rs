@@ -13,8 +13,8 @@ use crate::RuntimeNames;
 #[derive(Debug, Clone)]
 pub(crate) struct Context {
   portable_project_root: Option<Utf8PathBuf>,
-  /// The runtime names [`crate::RuntimeSpec`] deserialization interns into.
-  /// Caches that never hold a runtime spec (the loader cache) leave it empty.
+  /// The runtime names [`crate::RuntimeSpec`] deserialization interns into,
+  /// passed per decode call by the compilation that owns the cache entry.
   runtime_names: Option<Arc<RuntimeNames>>,
 }
 
@@ -47,7 +47,7 @@ pub(crate) fn runtime_names_of<'a>(guard: &'a ContextGuard<'_>) -> Option<&'a Ar
 /// let bytes = codec.encode(&my_data)?;
 ///
 /// // Decode bytes back to data
-/// let my_data: MyType = codec.decode(&bytes)?;
+/// let my_data: MyType = codec.decode(&bytes, None)?;
 /// ```
 #[derive(Debug, Clone)]
 pub struct CacheCodec {
@@ -55,14 +55,11 @@ pub struct CacheCodec {
 }
 
 impl CacheCodec {
-  pub fn new(
-    portable_project_root: Option<Utf8PathBuf>,
-    runtime_names: Option<Arc<RuntimeNames>>,
-  ) -> Self {
+  pub fn new(portable_project_root: Option<Utf8PathBuf>) -> Self {
     Self {
       context: Context {
         portable_project_root,
-        runtime_names,
+        runtime_names: None,
       },
     }
   }
@@ -74,11 +71,17 @@ impl CacheCodec {
     to_bytes(data, &self.context).map_err(rspack_error::Error::from_error)
   }
 
-  pub fn decode<T>(&self, bytes: &[u8]) -> Result<T>
+  /// Decodes a cached value. `runtime_names` is the compilation's runtime
+  /// names; a cached [`crate::RuntimeSpec`] interns its names into them.
+  pub fn decode<T>(&self, bytes: &[u8], runtime_names: Option<&Arc<RuntimeNames>>) -> Result<T>
   where
     T: Archive,
     T::Archived: for<'a> CheckBytes<Validator<'a>> + Deserialize<T, Deserializer>,
   {
-    from_bytes(bytes, &self.context).map_err(rspack_error::Error::from_error)
+    let context = Context {
+      portable_project_root: self.context.portable_project_root.clone(),
+      runtime_names: runtime_names.cloned(),
+    };
+    from_bytes(bytes, &context).map_err(rspack_error::Error::from_error)
   }
 }

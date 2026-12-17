@@ -75,6 +75,7 @@ impl Compiler {
 
       let compilation_logging = self.compilation.get_logging().clone();
       compilation_logging.clear();
+      let runtime_names = self.compilation.runtime_names.clone();
 
       let mut next_compilation = Compilation::new(
         self.id,
@@ -114,7 +115,7 @@ impl Compiler {
         self.output_filesystem.clone(),
         true,
         self.compiler_context.clone(),
-        self.runtime_names.clone(),
+        runtime_names,
       );
       next_compilation.hot_index = self.compilation.hot_index;
 

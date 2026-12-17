@@ -17,7 +17,7 @@ use super::{
   CacheKey, CacheValue, Etag, FileCacheStrategy,
   cache_value::{CacheValueData, ErasedCacheValue},
 };
-use crate::{InfrastructureLogger, Logger};
+use crate::{InfrastructureLogger, Logger, RuntimeNames};
 
 pub(super) const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_IDLE_TIMEOUT_FOR_INITIAL_STORE: Duration = Duration::from_secs(5);
@@ -224,10 +224,14 @@ impl IdleFileCache {
     &self,
     key: CacheKey,
     etag: Option<Etag>,
+    runtime_names: Option<&Arc<RuntimeNames>>,
   ) -> Option<CacheValue<T>> {
-    let restored = self
-      .strategy
-      .restore(&key, etag.as_ref(), CacheValue::<T>::decoder());
+    let restored = self.strategy.restore(
+      &key,
+      etag.as_ref(),
+      CacheValue::<T>::decoder(),
+      runtime_names,
+    );
     restored.and_then(ErasedCacheValue::downcast)
   }
 

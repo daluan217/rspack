@@ -5,13 +5,13 @@ use std::{
 
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
-use rspack_core::{Cache, CompilerOptions, InfrastructureLogSink, RuntimeNames, create_cache};
+use rspack_core::{Cache, CompilerOptions, InfrastructureLogSink, create_cache};
 use rspack_fs::{NativeFileSystem, ReadableFileSystem};
 
 /// One shared cache, initialized from the first compiler that uses it.
 #[napi]
 pub struct JsCache {
-  cache: OnceLock<(Arc<Cache>, Arc<RuntimeNames>)>,
+  cache: OnceLock<Arc<Cache>>,
   build_start: Instant,
 }
 
@@ -21,18 +21,14 @@ impl JsCache {
     options: &CompilerOptions,
     input_filesystem: Arc<dyn ReadableFileSystem>,
     infrastructure_log_sink: Arc<dyn InfrastructureLogSink>,
-  ) -> (Arc<Cache>, Arc<RuntimeNames>) {
-    let (cache, runtime_names) = self.cache.get_or_init(|| {
-      let runtime_names = Arc::new(RuntimeNames::default());
-      let cache = Arc::new(create_cache(
+  ) -> Arc<Cache> {
+    Arc::clone(self.cache.get_or_init(|| {
+      Arc::new(create_cache(
         options,
         input_filesystem,
         infrastructure_log_sink,
-        runtime_names.clone(),
-      ));
-      (cache, runtime_names)
-    });
-    (cache.clone(), runtime_names.clone())
+      ))
+    }))
   }
 }
 
@@ -49,14 +45,14 @@ impl JsCache {
   #[napi]
   pub fn begin_idle(&mut self) {
     let build_time = self.build_start.elapsed();
-    if let Some((cache, _)) = self.cache.get() {
+    if let Some(cache) = self.cache.get() {
       cache.begin_idle(build_time);
     }
   }
 
   #[napi]
   pub fn end_idle(&mut self) {
-    if let Some((cache, _)) = self.cache.get() {
+    if let Some(cache) = self.cache.get() {
       cache.end_idle();
     }
     self.build_start = Instant::now();
@@ -65,7 +61,7 @@ impl JsCache {
   #[napi(ts_return_type = "Promise<void>")]
   pub fn shutdown<'env>(&self, env: &'env Env) -> napi::Result<PromiseRaw<'env, ()>> {
     // Own storage until shutdown completes, independently of the JS wrapper.
-    let cache = self.cache.get().map(|(cache, _)| cache.clone());
+    let cache = self.cache.get().cloned();
     rspack_napi::runtime::promise_from_future(env, async move {
       if let Some(cache) = cache {
         cache.shutdown().await;

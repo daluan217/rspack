@@ -437,6 +437,7 @@ impl SourceMapDevToolPlugin {
         cache.get::<CachedSourceMapDevToolPluginEntry>(
           &filename,
           Some(Etag::from(asset.info.version.clone())),
+          None,
         )
       } else {
         None

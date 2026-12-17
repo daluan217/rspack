@@ -318,11 +318,11 @@ pub struct Compilation {
   /// Rebuilds use incremental invalidation instead of restoring module build results.
   pub is_rebuild: bool,
   pub compiler_context: Arc<CompilerContext>,
-  /// The runtime names shared with the compiler.
+  /// The runtime names of this compilation.
   ///
   /// Every [`RuntimeSpec`] of this compilation resolves its ids through this
-  /// handle; it outlives the compilation so incremental artifacts keep their
-  /// meaning across rebuilds.
+  /// handle. A new compilation inherits it from the previous one, so the ids
+  /// stored in incremental artifacts keep their meaning across rebuilds.
   pub runtime_names: Arc<RuntimeNames>,
 }
 
