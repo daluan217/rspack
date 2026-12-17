@@ -15,6 +15,9 @@ export interface EncodeExtrasOptions {
 
 const MAX_PLAIN_JSON_DEPTH = 16;
 
+const omitBigIntReplacer = (_key: string, val: unknown): unknown =>
+  typeof val === 'bigint' ? undefined : val;
+
 // Fast recursive check that only accepts values whose JSON.stringify output
 // round-trips without loss (plain objects/arrays, finite non--0 numbers, strings,
 // booleans, null). Anything else (Set, Map, Date, RegExp, BigInt, Uint8Array,
@@ -150,7 +153,7 @@ export const encodeExtras = (
       continue;
     }
     try {
-      const json = JSON.stringify(value);
+      const json = JSON.stringify(value, omitBigIntReplacer);
       if (json !== undefined) {
         if (jsonKeys === undefined) {
           jsonKeys = [];
@@ -159,8 +162,11 @@ export const encodeExtras = (
         jsonKeys.push(key);
         jsonValues!.push(json);
       }
-    } catch {
-      // Skip values that cannot be serialized via v8 or JSON.
+    } catch (err) {
+      console.warn(
+        `[Rspack] Failed to serialize extra property "${key}", skipping:`,
+        err,
+      );
     }
   }
 

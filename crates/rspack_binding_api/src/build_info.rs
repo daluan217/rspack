@@ -1,5 +1,4 @@
 use std::{
-  cell::RefCell,
   rc::{Rc, Weak},
   sync::{
     LazyLock,
@@ -10,14 +9,15 @@ use std::{
 use napi::{
   Env, JsString, JsValue, Property, PropertyAttributes, Unknown,
   bindgen_prelude::{
-    Array, FromNapiMutRef, FromNapiValue, JsObjectValue, Object, ToNapiValue, ValidateNapiValue,
+    Array, BufferSlice, Either, FromNapiMutRef, FromNapiValue, JsObjectValue, Object, ToNapiValue,
+    ValidateNapiValue,
   },
 };
 use rspack_core::{
   CompilationAssets, CompilerId, Extras, FreezeLock, ModuleIdentifier, SerializedJsValue,
   WeakBindingCell,
 };
-use rspack_napi::unknown_to_json_value;
+use rspack_intern::{Atom, IndexAtomMap};
 use rustc_hash::FxHashSet;
 
 use crate::{module::ModuleHandle, shared_properties::define_shared_properties, symbols};
@@ -201,10 +201,10 @@ fn own_enumerable_string_keys(object: &Object<'_>) -> napi::Result<Vec<String>> 
   Ok(keys)
 }
 
-pub(crate) fn sync_build_info_extras(
-  env: &Env,
+pub(crate) fn sync_build_info_extras<'env>(
+  env: &'env Env,
   module: &ModuleHandle,
-  build_info: &mut Object<'_>,
+  build_info: &mut Object<'env>,
 ) -> napi::Result<()> {
   let prev_version = module.build_info_extras_version();
   // Snapshot Rust extras before mutating JS properties so user setters cannot
@@ -227,16 +227,48 @@ pub(crate) fn sync_build_info_extras(
   // `buildInfo` do not recursively re-enter refresh; roll back on error so a
   // failed refresh is retried on the next access.
   module.set_build_info_extras_version(version);
-  let result = apply_build_info_extras(env, build_info, &extras);
+  let result = apply_build_info_extras(env, module.compiler_id, build_info, &extras);
   if result.is_err() {
     module.set_build_info_extras_version(prev_version);
   }
   result
 }
 
-fn apply_build_info_extras(
-  env: &Env,
-  build_info: &mut Object<'_>,
+type EncodedExtras<'env> = Option<(
+  Vec<JsString<'env>>,
+  Vec<Either<JsString<'env>, BufferSlice<'env>>>,
+)>;
+
+fn collect_encoded_extras<'env>(
+  env: &'env Env,
+  extras: &Extras,
+) -> napi::Result<EncodedExtras<'env>> {
+  if extras.is_empty() {
+    return Ok(None);
+  }
+  let mut keys = Vec::with_capacity(extras.len());
+  let mut values = Vec::with_capacity(extras.len());
+  for (key, value) in extras.iter() {
+    if KNOWN_BUILD_INFO_FIELD_NAMES.contains(key.as_str()) {
+      continue;
+    }
+    keys.push(env.create_string(key.as_str())?);
+    values.push(match value {
+      SerializedJsValue::Json(json) => Either::A(env.create_string(json.as_ref())?),
+      SerializedJsValue::Buffer(bytes) => Either::B(BufferSlice::copy_from(env, bytes)?),
+    });
+  }
+  if keys.is_empty() {
+    Ok(None)
+  } else {
+    Ok(Some((keys, values)))
+  }
+}
+
+fn apply_build_info_extras<'env>(
+  env: &'env Env,
+  compiler_id: CompilerId,
+  build_info: &mut Object<'env>,
   extras: &Extras,
 ) -> napi::Result<()> {
   for key in own_enumerable_string_keys(build_info)? {
@@ -250,22 +282,8 @@ fn apply_build_info_extras(
     }
   }
 
-  for (key, value) in extras.iter() {
-    if KNOWN_BUILD_INFO_FIELD_NAMES.contains(key.as_str()) {
-      continue;
-    }
-    let SerializedJsValue::Json(json) = value else {
-      continue;
-    };
-    let parsed: serde_json::Value = serde_json::from_str(json).map_err(|err| {
-      napi::Error::from_reason(format!(
-        "Failed to deserialize buildInfo extra value for '{key}': {err}"
-      ))
-    })?;
-    let js_key = env.create_string(key.as_str())?;
-    let napi_val = unsafe { ToNapiValue::to_napi_value(env.raw(), &parsed)? };
-    let js_val = unsafe { Unknown::from_raw_unchecked(env.raw(), napi_val) };
-    build_info.set_property(js_key, js_val)?;
+  if let Some((keys, values)) = collect_encoded_extras(env, extras)? {
+    crate::js_helpers::hydrate_build_info(env, compiler_id, *build_info, keys, values)?;
   }
 
   Ok(())
@@ -396,8 +414,87 @@ fn create_known_private_properties(env: &Env, properties: &mut Vec<Property>) ->
   Ok(())
 }
 
-thread_local! {
-  static BUILD_INFO_PROPERTIES_BUFFER: RefCell<Vec<Property>> = const { RefCell::new(Vec::new()) };
+#[napi(
+  ts_args_type = "buildInfo: KnownBuildInfo, bufferKeys?: Array<string>, bufferValues?: Array<Buffer>, jsonKeys?: Array<string>, jsonValues?: Array<string>"
+)]
+pub fn build_info_commit_extras(
+  env: &Env,
+  build_info: Object<'_>,
+  buffer_keys: Option<Vec<String>>,
+  buffer_values: Option<Vec<BufferSlice<'_>>>,
+  json_keys: Option<Vec<String>>,
+  json_values: Option<Vec<String>>,
+) -> napi::Result<()> {
+  unsafe { <&KnownBuildInfo>::validate(env.raw(), build_info.raw())? };
+
+  let mut new_extras = IndexAtomMap::default();
+  match (buffer_keys, buffer_values) {
+    (Some(keys), Some(values)) => {
+      if keys.len() != values.len() {
+        return Err(napi::Error::from_reason(
+          "buildInfoCommitExtras: bufferKeys and bufferValues length mismatch".to_string(),
+        ));
+      }
+      new_extras.reserve(keys.len());
+      for (key, value) in keys.into_iter().zip(values) {
+        if !KNOWN_BUILD_INFO_FIELD_NAMES.contains(key.as_str()) {
+          new_extras.insert(Atom::from(key), SerializedJsValue::from_buffer(&*value));
+        }
+      }
+    }
+    (None, None) => {}
+    _ => {
+      return Err(napi::Error::from_reason(
+        "buildInfoCommitExtras: bufferKeys and bufferValues must both be provided".to_string(),
+      ));
+    }
+  }
+
+  match (json_keys, json_values) {
+    (Some(keys), Some(values)) => {
+      if keys.len() != values.len() {
+        return Err(napi::Error::from_reason(
+          "buildInfoCommitExtras: jsonKeys and jsonValues length mismatch".to_string(),
+        ));
+      }
+      new_extras.reserve(keys.len());
+      for (key, json) in keys.into_iter().zip(values) {
+        if !KNOWN_BUILD_INFO_FIELD_NAMES.contains(key.as_str()) {
+          new_extras.insert(Atom::from(key), SerializedJsValue::from_json(json));
+        }
+      }
+    }
+    (None, None) => {}
+    _ => {
+      return Err(napi::Error::from_reason(
+        "buildInfoCommitExtras: jsonKeys and jsonValues must both be provided".to_string(),
+      ));
+    }
+  }
+
+  let _borrow_scope = unsafe { napi::bindgen_prelude::NativeBorrowScope::new() };
+  let this: &mut KnownBuildInfo =
+    unsafe { FromNapiMutRef::from_napi_mut_ref(env.raw(), build_info.raw())? };
+  let is_worker = this.worker;
+  this.with_mut(|module| {
+    let build_info = module.build_result_mut().build_info_mut();
+    if is_worker {
+      let mut next_extras = Extras::default();
+      next_extras.replace(new_extras);
+      if build_info.extras == next_extras {
+        return Ok(());
+      }
+      build_info.extras = next_extras;
+      build_info.extras_version = next_build_info_extras_version();
+    } else if new_extras.is_empty() {
+      if !build_info.extras.is_empty() {
+        build_info.extras.clear();
+      }
+    } else {
+      build_info.extras.replace(new_extras);
+    }
+    Ok(())
+  })
 }
 
 unsafe fn build_info_to_jsobject<'env>(
@@ -410,114 +507,42 @@ unsafe fn build_info_to_jsobject<'env>(
     let napi_val = ToNapiValue::to_napi_value(env, known)?;
     let mut object = Object::from_raw(env, napi_val);
 
-    let extras_version = BUILD_INFO_PROPERTIES_BUFFER.with(|ref_cell| -> napi::Result<u64> {
-      let mut properties = ref_cell.borrow_mut();
-      properties.clear();
-      define_shared_properties::<KnownBuildInfo>(env_wrapper, object, || {
-        let mut properties = Vec::with_capacity(6);
-        create_known_private_properties(env_wrapper, &mut properties)?;
-
-        let commit_custom_fields_fn: napi::bindgen_prelude::Function<'_, (), ()> = env_wrapper
-          .create_function_from_closure("commitCustomFieldsToRust", |ctx| {
-            let object = ctx.this::<Object>()?;
-            let env = ctx.env;
-            <&KnownBuildInfo>::validate(env.raw(), object.raw())?;
-            // Reading custom properties can invoke user getters that re-enter
-            // BuildInfo or the module cache. Finish that work before borrowing either.
-            let mut extras = Extras::default();
-            for name in own_enumerable_string_keys(&object)? {
-              if !KNOWN_BUILD_INFO_FIELD_NAMES.contains(name.as_str()) {
-                let js_key = env.create_string(&name)?;
-                let value = object.get_property::<JsString, Unknown>(js_key)?;
-                if let Some(json_value) = unknown_to_json_value(value)? {
-                  extras.insert_serialize(name, &json_value).map_err(|err| {
-                    napi::Error::from_reason(format!(
-                      "Failed to serialize buildInfo extra value: {err}"
-                    ))
-                  })?;
-                }
-              }
-            }
-
-            let _borrow_scope = napi::bindgen_prelude::NativeBorrowScope::new();
-            let this: &mut KnownBuildInfo =
-              FromNapiMutRef::from_napi_mut_ref(env.raw(), object.raw())?;
-            let is_worker = this.worker;
-            this.with_mut(|module| {
-              let build_info = module.build_result_mut().build_info_mut();
-              if is_worker {
-                if build_info.extras == extras {
-                  return Ok(());
-                }
-                build_info.extras = extras;
-                build_info.extras_version = next_build_info_extras_version();
-              } else if !build_info.extras.is_empty() || !extras.is_empty() {
-                build_info.extras = extras;
-              }
-              Ok(())
-            })
-          })?;
-
-        properties.push(
-          Property::new()
-            .with_name(
-              env_wrapper,
-              env_wrapper.symbol_for(symbols::COMMIT_CUSTOM_FIELDS_SYMBOL)?,
-            )?
-            .with_value(&commit_custom_fields_fn)
-            .with_property_attributes(PropertyAttributes::Configurable),
-        );
-        Ok(properties)
-      })?;
-
-      let extras_version = val.module.with_local_ref(|module| {
-        let build_info = module.build_info();
-        let extras = &build_info.extras;
-        if extras.is_empty() {
-          return Ok(build_info.extras_version);
-        }
-        properties.reserve(extras.len() + usize::from(val.module.is_worker()));
-        for (key, value) in extras.iter() {
-          if KNOWN_BUILD_INFO_FIELD_NAMES.contains(key.as_str()) {
-            continue;
-          }
-          let SerializedJsValue::Json(json) = value else {
-            continue;
-          };
-          let parsed: serde_json::Value = serde_json::from_str(json).map_err(|err| {
-            napi::Error::from_reason(format!(
-              "Failed to deserialize buildInfo extra value for '{key}': {err}"
-            ))
-          })?;
-          let napi_val = ToNapiValue::to_napi_value(env, &parsed)?;
-          let js_val = Unknown::from_raw_unchecked(env, napi_val);
-          properties.push(
-            Property::new()
-              .with_name(env_wrapper, env_wrapper.create_string(key.as_str())?)?
-              .with_value(&js_val),
-          );
-        }
-        Ok(build_info.extras_version)
-      })?;
-      if val.module.is_worker() {
-        // Install the worker-scoped Assets wrapper before exposing buildInfo so
-        // worker reads avoid the shared BindingCell reflector and still work
-        // if JS freezes or seals buildInfo.
-        let assets = Assets::new_worker(Rc::downgrade(val.module), val.module.identifier);
-        let raw_assets = ToNapiValue::to_napi_value(env, assets)?;
-        properties.push(
-          Property::new()
-            .with_name(
-              env_wrapper,
-              env_wrapper.symbol_for(symbols::BUILD_INFO_ASSETS_SYMBOL)?,
-            )?
-            .with_value(&Object::from_raw(env, raw_assets))
-            .with_property_attributes(PropertyAttributes::Configurable),
-        );
-      }
-      object.define_properties(&properties)?;
-      Ok(extras_version)
+    define_shared_properties::<KnownBuildInfo>(env_wrapper, object, || {
+      let mut properties = Vec::with_capacity(5);
+      create_known_private_properties(env_wrapper, &mut properties)?;
+      Ok(properties)
     })?;
+
+    let (extras_version, encoded_extras) = val.module.with_local_ref(|module| {
+      let build_info = module.build_info();
+      let encoded = collect_encoded_extras(env_wrapper, &build_info.extras)?;
+      Ok((build_info.extras_version, encoded))
+    })?;
+
+    if val.module.is_worker() {
+      // Install the worker-scoped Assets wrapper before exposing buildInfo so
+      // worker reads avoid the shared BindingCell reflector and still work
+      // if JS freezes or seals buildInfo.
+      let assets = Assets::new_worker(Rc::downgrade(val.module), val.module.identifier);
+      let raw_assets = ToNapiValue::to_napi_value(env, assets)?;
+      object.define_properties(&[Property::new()
+        .with_name(
+          env_wrapper,
+          env_wrapper.symbol_for(symbols::BUILD_INFO_ASSETS_SYMBOL)?,
+        )?
+        .with_value(&Object::from_raw(env, raw_assets))
+        .with_property_attributes(PropertyAttributes::Configurable)])?;
+    }
+
+    if let Some((keys, values)) = encoded_extras {
+      crate::js_helpers::hydrate_build_info(
+        env_wrapper,
+        val.module.compiler_id,
+        object,
+        keys,
+        values,
+      )?;
+    }
 
     Ok((object, extras_version))
   }
