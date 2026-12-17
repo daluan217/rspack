@@ -502,7 +502,7 @@ impl RuntimeSpec {
   }
 
   /// The ids of this spec, ordered by runtime name.
-  pub fn sorted_ids(&self) -> impl Iterator<Item = RuntimeNameId> + '_ {
+  pub fn sorted_ids(&self) -> impl Iterator<Item = RuntimeNameId> + use<> {
     let ids: SmallVec<[RuntimeNameId; 4]> = self
       .runtime_names
       .as_deref()
@@ -532,7 +532,7 @@ impl RuntimeSpec {
   }
 
   /// The runtime names of this spec, ordered by name.
-  pub fn iter(&self) -> impl Iterator<Item = SmolStr> + '_ {
+  pub fn iter(&self) -> impl Iterator<Item = SmolStr> + use<> {
     let names: SmallVec<[SmolStr; 4]> = self
       .runtime_names
       .as_deref()

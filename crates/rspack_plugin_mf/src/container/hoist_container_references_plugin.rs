@@ -222,12 +222,7 @@ async fn optimize_chunks(&self, compilation: &mut Compilation) -> Result<Option<
         .get(&runtime_chunk)
         .map(|chunk| (chunk.runtime().clone(), runtime_chunk))
     })
-    .flat_map(|(runtime, runtime_chunk)| {
-      runtime
-        .iter()
-        .map(move |r| (r, runtime_chunk))
-        .collect::<Vec<_>>()
-    })
+    .flat_map(|(runtime, runtime_chunk)| runtime.iter().map(move |r| (r, runtime_chunk)))
     .collect::<FxHashMap<_, _>>();
   for module in &all_modules_to_hoist {
     let runtime_chunks = compilation
