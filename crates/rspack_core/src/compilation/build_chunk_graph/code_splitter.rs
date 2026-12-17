@@ -752,7 +752,12 @@ impl CodeSplitter {
     if created && let Some(mut mutations) = compilation.incremental.mutations_write() {
       mutations.add(Mutation::ChunkAdd { chunk: chunk_ukey });
     }
-    let runtime = get_entry_runtime(name, options, &compilation.entries);
+    let runtime = get_entry_runtime(
+      &compilation.runtime_name_pool,
+      name,
+      options,
+      &compilation.entries,
+    );
     let chunk = compilation
       .build_chunk_graph_artifact
       .chunk_by_ukey
@@ -2090,7 +2095,7 @@ Or do you want to use the entrypoints '{name}' and '{runtime}' independently on 
           let cgi = ChunkGroupInfo::new(
             entrypoint.ukey,
             Arc::new(
-              RuntimeSpec::from_entry_options(&entry_options)
+              RuntimeSpec::from_entry_options(&compilation.runtime_name_pool, &entry_options)
                 .expect("should have runtime for AsyncEntrypoint"),
             ),
             entry_options

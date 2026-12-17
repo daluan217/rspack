@@ -56,7 +56,7 @@ impl From<&CodeGenerationResults> for JsCodegenerationResults {
             }
             rspack_core::RuntimeMode::Map => {
               runtime_result_map.map.iter().for_each(|(k, v)| {
-                runtime_map.insert(rspack_core::runtime_key_of_bits(k), v.as_ref().into());
+                runtime_map.insert(get_runtime_key(k).clone(), v.as_ref().into());
               });
             }
           };

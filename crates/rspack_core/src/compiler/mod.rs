@@ -19,7 +19,7 @@ pub use self::rebuild::CompilationRecords;
 use crate::{
   BoxPlugin, CacheOptions, CleanOptions, Compilation, CompilationAsset, CompilationLogging,
   CompilerOptions, CompilerPlatform, ContextModuleFactory, Filename, KeepPattern,
-  NormalModuleFactory, PluginDriver, ResolverFactory, SharedPluginDriver,
+  NormalModuleFactory, PluginDriver, ResolverFactory, RuntimeNamePool, SharedPluginDriver,
   artifacts::IncrementalArtifacts,
   cache::{
     Cache, CacheFacade, CacheValue, CompilerCache, LoaderCache, create_loader_cache, namespace,
@@ -124,6 +124,11 @@ pub struct Compiler {
   pub platform: Arc<CompilerPlatform>,
   compiler_context: Arc<CompilerContext>,
   last_records: Option<Arc<CompilationRecords>>,
+  /// The runtime name interner shared with the current compilation.
+  ///
+  /// Runtime specs of incremental artifacts keep their ids across rebuilds, so
+  /// the pool outlives every single [`Compilation`].
+  pub runtime_name_pool: Arc<RuntimeNamePool>,
 }
 
 impl Compiler {
@@ -141,6 +146,7 @@ impl Compiler {
     compiler_context: Option<Arc<CompilerContext>>,
     platform: Arc<CompilerPlatform>,
     cache: Arc<Cache>,
+    runtime_name_pool: Arc<RuntimeNamePool>,
   ) -> Self {
     #[cfg(debug_assertions)]
     {
@@ -185,6 +191,7 @@ impl Compiler {
         output_filesystem.clone(),
         false,
         compiler_context.clone(),
+        runtime_name_pool.clone(),
       ),
       compiler_path,
       output_filesystem,
@@ -201,6 +208,7 @@ impl Compiler {
       platform,
       compiler_context,
       last_records: None,
+      runtime_name_pool,
     }
   }
 
@@ -331,6 +339,7 @@ impl Compiler {
         self.output_filesystem.clone(),
         false,
         self.compiler_context.clone(),
+        self.runtime_name_pool.clone(),
       ),
     );
     self.compile().await?;
@@ -348,6 +357,9 @@ impl Compiler {
   }
   #[instrument("Compiler:compile", target=TRACING_BENCH_TARGET,skip_all)]
   async fn compile(&mut self) -> Result<()> {
+    // A new build collects runtime names again; the consumption-phase snapshot
+    // of the previous build is dropped until this one freezes it.
+    self.runtime_name_pool.begin_collection();
     let resolver_cache = self.compilation.resolver_cache.as_ref();
     self
       .resolver_factory

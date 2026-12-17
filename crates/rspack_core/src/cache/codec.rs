@@ -1,20 +1,39 @@
+use std::sync::Arc;
+
 use rspack_cacheable::{
   __private::rkyv::{Archive, Deserialize, Serialize, bytecheck::CheckBytes},
-  Deserializer, Serializer, Validator, from_bytes, to_bytes,
+  ContextGuard, Deserializer, Serializer, Validator, from_bytes, to_bytes,
 };
 use rspack_error::Result;
 use rspack_paths::{Utf8Path, Utf8PathBuf};
 
+use crate::RuntimeNamePool;
+
 /// Internal cacheable context for serialization
 #[derive(Debug, Clone)]
-struct Context {
+pub(crate) struct Context {
   portable_project_root: Option<Utf8PathBuf>,
+  /// The pool [`crate::RuntimeSpec`] deserialization interns its runtime names
+  /// into. Caches that never hold a runtime spec (the loader cache) leave it
+  /// empty.
+  runtime_name_pool: Option<Arc<RuntimeNamePool>>,
 }
 
 impl rspack_cacheable::CacheableContext for Context {
   fn project_root(&self) -> Option<&Utf8Path> {
     self.portable_project_root.as_deref()
   }
+}
+
+/// The runtime name pool registered in the cacheable context, if any.
+pub(crate) fn runtime_name_pool_of<'a>(
+  guard: &'a ContextGuard<'_>,
+) -> Option<&'a Arc<RuntimeNamePool>> {
+  let context: &'a dyn rspack_cacheable::CacheableContext = &**guard;
+  (context as &dyn std::any::Any)
+    .downcast_ref::<Context>()?
+    .runtime_name_pool
+    .as_ref()
 }
 
 /// Cache codec for encoding and decoding cacheable data
@@ -39,10 +58,14 @@ pub struct CacheCodec {
 }
 
 impl CacheCodec {
-  pub fn new(portable_project_root: Option<Utf8PathBuf>) -> Self {
+  pub fn new(
+    portable_project_root: Option<Utf8PathBuf>,
+    runtime_name_pool: Option<Arc<RuntimeNamePool>>,
+  ) -> Self {
     Self {
       context: Context {
         portable_project_root,
+        runtime_name_pool,
       },
     }
   }

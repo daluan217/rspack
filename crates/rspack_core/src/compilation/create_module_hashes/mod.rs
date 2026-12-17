@@ -50,10 +50,7 @@ async fn create_module_hashes_pass_impl(compilation: &mut Compilation) -> Result
         .build_chunk_graph_artifact
         .chunk_graph
         .get_module_runtimes(*mi, &compilation.build_chunk_graph_artifact.chunk_by_ukey);
-      let module_runtime_keys = module_runtimes
-        .values()
-        .map(RuntimeSpec::bits)
-        .collect::<HashSet<_>>();
+      let module_runtime_keys = module_runtimes.values().collect::<HashSet<_>>();
 
       if let Some(runtime_map) = compilation.cgm_hash_artifact.get_runtime_map(mi) {
         if module_runtimes.is_empty() {

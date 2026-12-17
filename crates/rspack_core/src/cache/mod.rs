@@ -28,6 +28,7 @@ pub use cache_facade::{CacheFacade, ItemCacheFacade, MultiItemCache};
 pub use cache_key::CacheKey;
 pub use cache_value::CacheValue;
 pub use codec::CacheCodec;
+pub(crate) use codec::runtime_name_pool_of;
 pub use etag::Etag;
 pub use file_cache_strategy::FileCacheStrategy;
 pub use idle_file_cache::IdleFileCache;
@@ -41,13 +42,14 @@ pub use snapshot::{FileSystemInfo, Snapshot, SnapshotValidationResult};
 pub use statistics::{CacheCounters, CacheInfo, CacheRecord};
 pub use storage::{Cache, CompilerCache};
 
-use crate::{CompilerOptions, InfrastructureLogSink, InfrastructureLogger};
+use crate::{CompilerOptions, InfrastructureLogSink, InfrastructureLogger, RuntimeNamePool};
 
 /// Creates cache storage independently of a compiler's namespace.
 pub fn create_cache(
   compiler_options: &CompilerOptions,
   input_filesystem: Arc<dyn ReadableFileSystem>,
   infrastructure_log_sink: Arc<dyn InfrastructureLogSink>,
+  runtime_name_pool: Arc<RuntimeNamePool>,
 ) -> Cache {
   let logger = Arc::new(InfrastructureLogger::new(
     "rspack.cache",
@@ -63,7 +65,7 @@ pub fn create_cache(
     crate::CacheOptions::Persistent(options) => options,
   };
 
-  let codec = Arc::new(CacheCodec::new(None));
+  let codec = Arc::new(CacheCodec::new(None, Some(runtime_name_pool)));
   let file_system_info = FileSystemInfo::new(
     input_filesystem,
     logger.get_child("rspack.FileSystemInfo"),

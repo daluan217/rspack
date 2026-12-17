@@ -30,10 +30,10 @@ use crate::{
   DependenciesBlockData, DependencyCodeGenerationRef, DependencyId, ExportProvided,
   ExportsInfoArtifact, FileSystemInfo, Filename, GetTargetResult, ImportPhase, LoaderCache,
   ModuleCodeTemplate, ModuleExecutorHandle, ModuleGraph, ModuleGraphCacheArtifact, ModuleLayer,
-  ModuleOptions, ModuleType, OptimizationBailoutItem, Resolve, ResolverFactory, RuntimeSpec,
-  SharedPluginDriver, SideEffectsStateArtifact, Snapshot, SourceType, TypeReexportPresenceMode,
-  cache::Etag, dependencies_block::dependencies_block_update_hash, get_target,
-  value_cache_versions::ValueCacheVersions,
+  ModuleOptions, ModuleType, OptimizationBailoutItem, Resolve, ResolverFactory, RuntimeNamePool,
+  RuntimeSpec, SharedPluginDriver, SideEffectsStateArtifact, Snapshot, SourceType,
+  TypeReexportPresenceMode, cache::Etag, dependencies_block::dependencies_block_update_hash,
+  get_target, value_cache_versions::ValueCacheVersions,
 };
 
 #[derive(Debug)]
@@ -52,6 +52,7 @@ pub struct BuildContext {
   pub runtime_template: ModuleCodeTemplate,
   pub plugin_driver: SharedPluginDriver,
   pub fs: Arc<dyn ReadableFileSystem>,
+  pub runtime_name_pool: Arc<RuntimeNamePool>,
 }
 
 /// Build outputs and build metadata shared via `Arc` between a [`Module`] and `ModuleBuildCache`.

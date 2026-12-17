@@ -512,7 +512,7 @@ async fn generate_hot_update(
         continue;
       }
       for runtime in removed.iter() {
-        let spec = RuntimeSpec::from_name(&runtime);
+        let spec = RuntimeSpec::from_name(&compilation.runtime_name_pool, &runtime);
         if !connection.is_target_active(
           module_graph,
           Some(&spec),

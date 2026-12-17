@@ -145,9 +145,14 @@ impl ModuleGraphConnection {
           return Ok(JsConnectionState::Bool(true));
         };
         let runtime_spec = runtime.map(|r| match r {
-          napi::Either::A(name) => rspack_core::RuntimeSpec::from_name(&name),
+          napi::Either::A(name) => {
+            rspack_core::RuntimeSpec::from_name(&compilation.runtime_name_pool, &name)
+          }
           napi::Either::B(names) => {
-            rspack_core::RuntimeSpec::from_names(names.iter().map(String::as_str))
+            rspack_core::RuntimeSpec::from_names(
+              &compilation.runtime_name_pool,
+              names.iter().map(String::as_str),
+            )
           }
         });
         let default_mgc: rspack_core::ModuleGraphCacheArtifact = Default::default();

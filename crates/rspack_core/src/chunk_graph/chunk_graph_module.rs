@@ -376,10 +376,14 @@ impl ChunkGraph {
           module_identifier.hash(&mut hasher);
         }
         visited_modules.insert(*module_identifier);
+        let runtime_name_pool = runtime.and_then(|runtime| runtime.pool().cloned());
         for_each_runtime(
           runtime,
           |runtime| {
-            let runtime = runtime.map(RuntimeSpec::from_id);
+            let runtime = match (runtime, runtime_name_pool.as_ref()) {
+              (Some(id), Some(pool)) => Some(RuntimeSpec::from_id(pool, id)),
+              _ => None,
+            };
             let active_state = connection.active_state(
               mg,
               runtime.as_ref(),

@@ -141,7 +141,7 @@ impl ExportInfoData {
     .into()
   }
 
-  pub fn get_used_info(&self) -> Cow<'_, str> {
+  pub fn get_used_info(&self, pool: &RuntimeNamePool) -> Cow<'_, str> {
     if let Some(global_used) = self.global_used() {
       return match global_used {
         UsageState::Unused => "unused".into(),
@@ -155,7 +155,7 @@ impl ExportInfoData {
 
       for (runtime, used) in used_in_runtime.iter() {
         let list = map.entry(*used).or_insert(vec![]);
-        list.push(RuntimeNamePool::name(*runtime));
+        list.push(pool.name(*runtime));
       }
 
       let specific_info: Vec<String> = map
