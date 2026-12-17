@@ -29,6 +29,9 @@ pub struct Cache {
   storage: CacheStorage,
   logger: Arc<InfrastructureLogger>,
   statistics: Arc<CacheStatistics>,
+  /// The runtime names shared by every compiler that uses this cache, so a
+  /// cached value's runtime specs stay in the requesting compiler's id space.
+  runtime_names: Arc<RuntimeNames>,
 }
 
 impl Cache {
@@ -37,6 +40,7 @@ impl Cache {
     memory_cache: Option<MemoryCache>,
     idle_file_cache: Option<IdleFileCache>,
     logger: Arc<InfrastructureLogger>,
+    runtime_names: Arc<RuntimeNames>,
   ) -> Self {
     Self {
       storage: CacheStorage {
@@ -45,23 +49,23 @@ impl Cache {
       },
       logger,
       statistics: Default::default(),
+      runtime_names,
     }
   }
 
   pub fn new_disabled(logger: Arc<InfrastructureLogger>) -> Self {
-    Self::new(None, None, logger)
+    Self::new(None, None, logger, Arc::new(RuntimeNames::default()))
   }
 
   pub fn logger(&self) -> &InfrastructureLogger {
     &self.logger
   }
 
-  pub fn get<T: CacheValueData>(
-    &self,
-    key: CacheKey,
-    etag: Option<Etag>,
-    runtime_names: Option<&Arc<RuntimeNames>>,
-  ) -> Option<CacheValue<T>> {
+  pub fn runtime_names(&self) -> &Arc<RuntimeNames> {
+    &self.runtime_names
+  }
+
+  pub fn get<T: CacheValueData>(&self, key: CacheKey, etag: Option<Etag>) -> Option<CacheValue<T>> {
     let storage = &self.storage;
     if let Some(memory_cache) = &storage.memory_cache {
       match memory_cache.get(&key, etag.as_ref()) {
@@ -78,7 +82,7 @@ impl Cache {
       return None;
     };
 
-    match file_cache.restore::<T>(key.clone(), etag.clone(), runtime_names) {
+    match file_cache.restore::<T>(key.clone(), etag.clone(), Some(&self.runtime_names)) {
       Some(value) => {
         if let Some(memory_cache) = &storage.memory_cache {
           memory_cache.store(key, etag, value.clone());

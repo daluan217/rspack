@@ -78,7 +78,7 @@ impl ResolverCache {
     let lock = Arc::clone(self.locks.entry(key).or_default().value());
     let _guard = lock.lock().await;
     let item = self.cache.get_item_cache(&format!("{key:016x}"), None);
-    if let Some(cached) = item.get::<CachedResolution>(None)
+    if let Some(cached) = item.get::<CachedResolution>()
       && matches!(
         self
           .file_system_info

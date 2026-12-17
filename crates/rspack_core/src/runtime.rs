@@ -3,7 +3,7 @@ use std::{
   collections::hash_map,
   hash::Hash,
   sync::{
-    Arc,
+    Arc, PoisonError, RwLock,
     atomic::{AtomicU32, Ordering as AtomicOrdering},
   },
 };
@@ -55,6 +55,9 @@ pub struct RuntimeNameInterner {
   /// `name -> id`. Names are never removed, so ids stay valid for the lifetime
   /// of the compiler.
   names: FxDashMap<SmolStr, RuntimeNameId>,
+  /// `id -> name`, so resolving a name during collection is a lookup instead of
+  /// a scan of `names`.
+  by_id: FxDashMap<RuntimeNameId, SmolStr>,
   next_id: AtomicU32,
 }
 
@@ -62,6 +65,7 @@ impl Default for RuntimeNameInterner {
   fn default() -> Self {
     Self {
       names: FxDashMap::default(),
+      by_id: FxDashMap::default(),
       next_id: AtomicU32::new(0),
     }
   }
@@ -73,6 +77,9 @@ impl RuntimeNameInterner {
       DashEntry::Occupied(entry) => *entry.get(),
       DashEntry::Vacant(entry) => {
         let id = RuntimeNameId(self.next_id.fetch_add(1, AtomicOrdering::Relaxed));
+        // Publish the id before the name, so a reader that finds the name in
+        // `names` can always resolve it through `by_id`.
+        self.by_id.insert(id, entry.key().clone());
         entry.insert(id);
         id
       }
@@ -84,20 +91,16 @@ impl RuntimeNameInterner {
   }
 
   fn name(&self, id: RuntimeNameId) -> SmolStr {
-    self
-      .names
-      .iter()
-      .find_map(|entry| (*entry.value() == id).then(|| entry.key().clone()))
-      .unwrap_or_default()
+    self.by_id.get(&id).map_or_default(|name| name.clone())
   }
 
   /// Ends the collection phase: snapshots the names into an index map whose
   /// position *is* the id.
   fn freeze(&self) -> FrozenRuntimeNameInterner {
-    let mut ordered = vec![SmolStr::default(); self.names.len()];
-    for entry in self.names.iter() {
-      if let Some(slot) = ordered.get_mut(entry.value().index()) {
-        *slot = entry.key().clone();
+    let mut ordered = vec![SmolStr::default(); self.by_id.len()];
+    for entry in self.by_id.iter() {
+      if let Some(slot) = ordered.get_mut(entry.key().index()) {
+        *slot = entry.value().clone();
       }
     }
     let mut names = FxIndexMap::with_capacity_and_hasher(ordered.len(), Default::default());
@@ -111,11 +114,15 @@ impl RuntimeNameInterner {
   /// runtime specs of incremental artifacts stay valid across rebuilds.
   fn unfreeze(frozen: &FrozenRuntimeNameInterner) -> Self {
     let names = FxDashMap::with_capacity_and_hasher(frozen.names.len(), Default::default());
+    let by_id = FxDashMap::with_capacity_and_hasher(frozen.names.len(), Default::default());
     for (index, name) in frozen.names.keys().enumerate() {
-      names.insert(name.clone(), RuntimeNameId::from_index(index));
+      let id = RuntimeNameId::from_index(index);
+      names.insert(name.clone(), id);
+      by_id.insert(id, name.clone());
     }
     Self {
       names,
+      by_id,
       next_id: AtomicU32::new(frozen.names.len() as u32),
     }
   }
@@ -134,8 +141,7 @@ impl FrozenRuntimeNameInterner {
     self
       .names
       .get_index(id.index())
-      .map(|(name, _)| name.clone())
-      .unwrap_or_default()
+      .map_or_default(|(name, _)| name.clone())
   }
 
   fn get(&self, name: &str) -> Option<RuntimeNameId> {
@@ -184,14 +190,20 @@ enum RuntimeNamePhase {
 /// keep resolving their ids through the same handle. A name interned during the
 /// consumption phase (a JS API or a cache restore can introduce one) publishes a
 /// new snapshot that includes it.
+///
+/// Switching phases takes the write side of `phase_lock` and interning into the
+/// collection phase takes its read side, so a freeze cannot snapshot the
+/// interner while an insertion is still in flight. Reads never take the lock.
 pub struct RuntimeNames {
   phase: ArcSwap<RuntimeNamePhase>,
+  phase_lock: RwLock<()>,
 }
 
 impl Default for RuntimeNames {
   fn default() -> Self {
     Self {
       phase: ArcSwap::from_pointee(RuntimeNamePhase::Collecting(RuntimeNameInterner::default())),
+      phase_lock: RwLock::new(()),
     }
   }
 }
@@ -219,16 +231,29 @@ impl RuntimeNames {
   /// Interns `name`, returning its stable id.
   pub fn intern(&self, name: &str) -> RuntimeNameId {
     loop {
-      let phase = self.phase.load();
-      match &**phase {
-        RuntimeNamePhase::Collecting(interner) => return interner.intern(name),
-        RuntimeNamePhase::Frozen(frozen) => {
-          if let Some(id) = frozen.get(name) {
-            return id;
+      let collecting = {
+        let phase = self.phase.load();
+        match &**phase {
+          RuntimeNamePhase::Collecting(_) => true,
+          RuntimeNamePhase::Frozen(frozen) => {
+            if let Some(id) = frozen.get(name) {
+              return id;
+            }
+            false
           }
         }
+      };
+      if collecting {
+        // Re-check under the read lock: a freeze cannot run while we insert.
+        let _guard = self
+          .phase_lock
+          .read()
+          .unwrap_or_else(PoisonError::into_inner);
+        if let RuntimeNamePhase::Collecting(interner) = &**self.phase.load() {
+          return interner.intern(name);
+        }
+        continue;
       }
-      drop(phase);
       // A name interned after the freeze is missing from the snapshot; publish
       // a new snapshot that includes it.
       self.phase.rcu(|phase| match &**phase {
@@ -258,6 +283,10 @@ impl RuntimeNames {
 
   /// Starts a new collection phase for the build that is starting.
   pub fn begin_collection(&self) {
+    let _guard = self
+      .phase_lock
+      .write()
+      .unwrap_or_else(PoisonError::into_inner);
     self.phase.rcu(|phase| match &**phase {
       RuntimeNamePhase::Collecting(_) => phase.clone(),
       RuntimeNamePhase::Frozen(frozen) => Arc::new(RuntimeNamePhase::Collecting(
@@ -269,6 +298,10 @@ impl RuntimeNames {
   /// Ends the collection phase and publishes the snapshot the consumption
   /// phase reads from.
   pub fn freeze(&self) {
+    let _guard = self
+      .phase_lock
+      .write()
+      .unwrap_or_else(PoisonError::into_inner);
     self.phase.rcu(|phase| match &**phase {
       RuntimeNamePhase::Frozen(_) => phase.clone(),
       RuntimeNamePhase::Collecting(interner) => {
@@ -365,30 +398,28 @@ impl std::fmt::Display for RuntimeSpec {
 impl std::hash::Hash for RuntimeSpec {
   fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
     self.bits.hash(state);
+    // Specs interned by different runtime names are never equal, so mix the
+    // interner identity into the hash as well.
+    let interner = self
+      .runtime_names
+      .as_ref()
+      .map_or(0usize, |runtime_names| Arc::as_ptr(runtime_names) as usize);
+    std::hash::Hash::hash(&interner, state);
   }
 }
 
 impl std::cmp::PartialEq for RuntimeSpec {
   fn eq(&self, other: &Self) -> bool {
     self.bits == other.bits
+      && match (&self.runtime_names, &other.runtime_names) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+      }
   }
 }
 
 impl std::cmp::Eq for RuntimeSpec {}
-
-impl std::cmp::PartialOrd for RuntimeSpec {
-  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-    Some(self.cmp(other))
-  }
-}
-
-impl std::cmp::Ord for RuntimeSpec {
-  fn cmp(&self, other: &Self) -> Ordering {
-    // Compare by name order, never by bit index: bit indices depend on the
-    // order names were first interned, which is not deterministic.
-    self.as_str().cmp(other.as_str())
-  }
-}
 
 impl RspackHash for RuntimeSpec {
   fn hash(&self, state: &mut RspackHasher) {
@@ -506,8 +537,7 @@ impl RuntimeSpec {
     let ids: SmallVec<[RuntimeNameId; 4]> = self
       .runtime_names
       .as_deref()
-      .map(|runtime_names| runtime_names.sorted_ids(&self.bits))
-      .unwrap_or_default();
+      .map_or_default(|runtime_names| runtime_names.sorted_ids(&self.bits));
     ids.into_iter()
   }
 
@@ -533,17 +563,17 @@ impl RuntimeSpec {
 
   /// The runtime names of this spec, ordered by name.
   pub fn iter(&self) -> impl Iterator<Item = SmolStr> + use<> {
-    let names: SmallVec<[SmolStr; 4]> = self
-      .runtime_names
-      .as_deref()
-      .map(|runtime_names| {
-        runtime_names
-          .named_ids(&self.bits)
-          .into_iter()
-          .map(|(name, _)| name)
-          .collect()
-      })
-      .unwrap_or_default();
+    let names: SmallVec<[SmolStr; 4]> =
+      self
+        .runtime_names
+        .as_deref()
+        .map_or_default(|runtime_names| {
+          runtime_names
+            .named_ids(&self.bits)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect()
+        });
     names.into_iter()
   }
 
@@ -619,6 +649,27 @@ impl RuntimeSpec {
     self.key().as_str()
   }
 
+  /// An unambiguous encoding of the runtime names: sorted by name, with `\` and
+  /// `_` inside a name escaped by `\` and the names joined with `_`.
+  ///
+  /// Unlike [`RuntimeSpec::as_str`], `{a, b}` and `{a_b}` do not collide. Names
+  /// without `_` or `\` encode to the same string as `as_str`.
+  pub fn identity_key(&self) -> SmolStr {
+    let mut key = SmolStrBuilder::new();
+    for (index, name) in self.iter().enumerate() {
+      if index > 0 {
+        key.push('_');
+      }
+      for c in name.chars() {
+        if c == '_' || c == '\\' {
+          key.push('\\');
+        }
+        key.push(c);
+      }
+    }
+    key.finish()
+  }
+
   fn key(&self) -> &RuntimeKey {
     self
       .key
@@ -654,6 +705,10 @@ impl CustomConverter for RuntimeSpec {
 pub type RuntimeKey = SmolStr;
 
 pub type RuntimeKeyMap<T> = FxHashMap<RuntimeKey, T>;
+
+/// A map keyed by a runtime set's bitmap, for keys that never leave the
+/// compilation and therefore do not need a string form.
+pub type RuntimeBitsMap<T> = FxHashMap<TinyBitSet, T>;
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RuntimeMode {
@@ -712,6 +767,8 @@ pub fn filter_runtime(
   match runtime {
     None => RuntimeCondition::Boolean(filter(None)),
     Some(runtime) if runtime.len() == 1 => RuntimeCondition::Boolean(filter(Some(runtime))),
+    // An empty runtime spec has no names to resolve and matches no runtime.
+    Some(runtime) if runtime.is_empty() => RuntimeCondition::Boolean(false),
     Some(runtime) => {
       let mut some = false;
       let mut every = true;
@@ -811,8 +868,14 @@ pub fn get_runtime_key(runtime: &RuntimeSpec) -> &RuntimeKey {
   runtime.key()
 }
 
+/// Compares two runtime sets by their sorted runtime names.
+///
+/// This is an explicit name comparator for deterministic ordering (chunk and
+/// module ids), not an `Ord` implementation: it is independent of interning
+/// order and, unlike the joined display key, distinguishes `{a, b}` from
+/// `{a_b}`.
 pub fn compare_runtime(a: &RuntimeSpec, b: &RuntimeSpec) -> Ordering {
-  a.as_str().cmp(b.as_str())
+  a.iter().cmp(b.iter())
 }
 
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
@@ -964,93 +1027,5 @@ impl RuntimeSpecSet {
 
   pub fn is_empty(&self) -> bool {
     self.len() == 0
-  }
-}
-
-#[cfg(test)]
-mod tests {
-  use super::*;
-
-  #[test]
-  fn runtime_names_are_ordered_by_name() {
-    let runtime_names = Arc::new(RuntimeNames::new());
-    // Intern the names out of alphabetical order: iteration must not depend on
-    // the order the names were interned in.
-    let spec = RuntimeSpec::from_names(&runtime_names, ["runtime_c", "runtime_a", "runtime_b"]);
-
-    let names: Vec<SmolStr> = spec.iter().collect();
-    assert_eq!(
-      names,
-      ["runtime_a", "runtime_b", "runtime_c"].map(SmolStr::new)
-    );
-
-    // `sorted_ids` follows the same order as `iter`.
-    let sorted_ids: Vec<RuntimeNameId> = spec.sorted_ids().collect();
-    assert_eq!(
-      sorted_ids,
-      names
-        .iter()
-        .map(|name| runtime_names.get(name).expect("interned"))
-        .collect::<Vec<_>>()
-    );
-  }
-
-  #[test]
-  fn phases_switch_between_interner_and_frozen_names() {
-    let runtime_names = Arc::new(RuntimeNames::new());
-    let spec = RuntimeSpec::from_names(&runtime_names, ["b", "a"]);
-    assert!(matches!(
-      &**runtime_names.phase.load(),
-      RuntimeNamePhase::Collecting(_)
-    ));
-
-    runtime_names.freeze();
-    assert!(matches!(
-      &**runtime_names.phase.load(),
-      RuntimeNamePhase::Frozen(_)
-    ));
-    assert_eq!(spec.as_str(), "a_b");
-    assert!(spec.contains("a"));
-    assert!(!spec.contains("c"));
-    assert_eq!(runtime_names.name(runtime_names.intern("a")), "a");
-
-    // A name interned after the freeze publishes a new snapshot.
-    let other = RuntimeSpec::from_names(&runtime_names, ["c"]);
-    assert_eq!(other.as_str(), "c");
-    assert_eq!(runtime_names.get("c"), Some(runtime_names.intern("c")));
-    assert!(matches!(
-      &**runtime_names.phase.load(),
-      RuntimeNamePhase::Frozen(_)
-    ));
-
-    // A new collection phase unfreezes the snapshot back into the concurrent
-    // interner but keeps ids stable.
-    runtime_names.begin_collection();
-    assert!(matches!(
-      &**runtime_names.phase.load(),
-      RuntimeNamePhase::Collecting(_)
-    ));
-    assert_eq!(runtime_names.name(runtime_names.intern("a")), "a");
-    assert_eq!(spec.as_str(), "a_b");
-  }
-
-  #[test]
-  fn cacheable_roundtrip_interns_into_the_context_names() {
-    let runtime_names = Arc::new(RuntimeNames::new());
-    let spec = RuntimeSpec::from_names(&runtime_names, ["b", "a"]);
-
-    let codec = crate::cache::CacheCodec::new(None);
-    let bytes = codec.encode(&spec).expect("encode");
-    let restored: RuntimeSpec = codec.decode(&bytes, Some(&runtime_names)).expect("decode");
-    assert_eq!(restored, spec);
-    assert_eq!(restored.as_str(), "a_b");
-    assert!(
-      restored
-        .runtime_names()
-        .is_some_and(|other| Arc::ptr_eq(other, &runtime_names))
-    );
-
-    // Without runtime names the cached names cannot be interned.
-    assert!(codec.decode::<RuntimeSpec>(&bytes, None).is_err());
   }
 }

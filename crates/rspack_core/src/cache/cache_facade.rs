@@ -4,7 +4,6 @@ use super::{
   Cache, CacheKey, CacheRecord, CacheValue, Etag, cache_value::CacheValueData,
   statistics::CacheCounters,
 };
-use crate::RuntimeNames;
 
 /// A namespaced view of the shared cache.
 ///
@@ -47,9 +46,8 @@ impl CacheFacade {
     &self,
     identifier: &str,
     etag: Option<Etag>,
-    runtime_names: Option<&Arc<RuntimeNames>>,
   ) -> Option<CacheValue<T>> {
-    let value = self.cache.get(self.key(identifier), etag, runtime_names);
+    let value = self.cache.get(self.key(identifier), etag);
     self.record(if value.is_some() {
       CacheRecord::Hit
     } else {
@@ -91,13 +89,8 @@ pub struct ItemCacheFacade {
 }
 
 impl ItemCacheFacade {
-  pub fn get<T: CacheValueData>(
-    &self,
-    runtime_names: Option<&Arc<RuntimeNames>>,
-  ) -> Option<CacheValue<T>> {
-    let value = self
-      .cache
-      .get(self.key.clone(), self.etag.clone(), runtime_names);
+  pub fn get<T: CacheValueData>(&self) -> Option<CacheValue<T>> {
+    let value = self.cache.get(self.key.clone(), self.etag.clone());
     self.counters.record(if value.is_some() {
       CacheRecord::Hit
     } else {
@@ -128,12 +121,9 @@ impl MultiItemCache {
     }
   }
 
-  pub fn get<T: CacheValueData>(
-    &self,
-    runtime_names: Option<&Arc<RuntimeNames>>,
-  ) -> Option<CacheValue<T>> {
+  pub fn get<T: CacheValueData>(&self) -> Option<CacheValue<T>> {
     for item in &self.items {
-      if let Some(value) = item.get(runtime_names) {
+      if let Some(value) = item.get() {
         return Some(value);
       }
     }

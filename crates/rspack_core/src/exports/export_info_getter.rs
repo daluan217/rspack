@@ -157,6 +157,11 @@ impl ExportInfoData {
         let list = map.entry(*used).or_insert(vec![]);
         list.push(runtime_names.name(*runtime));
       }
+      // Runtime ids are handed out in interning order, which differs between
+      // processes; sort the names so the description stays stable.
+      for names in map.values_mut() {
+        names.sort_unstable();
+      }
 
       let specific_info: Vec<String> = map
         .iter()

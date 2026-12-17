@@ -17,7 +17,6 @@ use crate::{
   AsyncDependenciesBlockIdentifier, ChunkByUkey, ChunkGraph, ChunkGroup, ChunkGroupByUkey,
   ChunkGroupUkey, ChunkUkey, Compilation, ExternalModule, Module, ModuleGraph, ModuleIdentifier,
   ModuleIdsArtifact, RuntimeGlobals, RuntimeSpec, RuntimeSpecMap, RuntimeSpecSet, for_each_runtime,
-  get_runtime_key,
 };
 
 pub type ModuleIdMap<V> =
@@ -430,10 +429,7 @@ impl ChunkGraph {
     compilation
       .module_graph_cache_artifact
       .cached_module_graph_hash(
-        (
-          module.identifier(),
-          runtime.map(|r| get_runtime_key(r).clone()),
-        ),
+        (module.identifier(), runtime.map(|r| r.bits().clone())),
         || {
           let mut hasher = FxHasher::default();
           let module_identifier = module.identifier();

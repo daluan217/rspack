@@ -19,7 +19,7 @@ pub use self::rebuild::CompilationRecords;
 use crate::{
   BoxPlugin, CacheOptions, CleanOptions, Compilation, CompilationAsset, CompilationLogging,
   CompilerOptions, CompilerPlatform, ContextModuleFactory, Filename, KeepPattern,
-  NormalModuleFactory, PluginDriver, ResolverFactory, RuntimeNames, SharedPluginDriver,
+  NormalModuleFactory, PluginDriver, ResolverFactory, SharedPluginDriver,
   artifacts::IncrementalArtifacts,
   cache::{
     Cache, CacheFacade, CacheValue, CompilerCache, LoaderCache, create_loader_cache, namespace,
@@ -154,6 +154,9 @@ impl Compiler {
     let plugin_driver = PluginDriver::new(options.clone(), plugins, resolver_factory.clone());
     let buildtime_plugin_driver =
       PluginDriver::new(options.clone(), buildtime_plugins, resolver_factory.clone());
+    // Every compiler using this cache shares its runtime names, so cached
+    // runtime specs stay in the same id space as the compiler that reads them.
+    let runtime_names = cache.runtime_names().clone();
     let cache = CompilerCache::new(cache, compiler_path.clone(), &options.cache);
     let loader_cache = create_loader_cache(&options, &cache);
     let incremental = Incremental::new_cold(options.incremental);
@@ -185,7 +188,7 @@ impl Compiler {
         output_filesystem.clone(),
         false,
         compiler_context.clone(),
-        Arc::new(RuntimeNames::default()),
+        runtime_names,
       ),
       compiler_path,
       output_filesystem,
@@ -282,7 +285,7 @@ impl Compiler {
   #[instrument("Compiler:build",target=TRACING_BENCH_TARGET, skip_all)]
   async fn build_inner(&mut self) -> Result<()> {
     if let Some(meta_cache) = self.meta_cache()
-      && let Some(restored) = meta_cache.get::<Meta>("state", None, None)
+      && let Some(restored) = meta_cache.get::<Meta>("state", None)
       && self.compiler_context.dependency_id() == 0
     {
       self

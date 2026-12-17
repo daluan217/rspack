@@ -296,7 +296,7 @@ pub(crate) async fn before_normal_chain(
     return Ok(LoaderCacheAction::Disabled);
   };
   let cache_key = CacheKey::from(cache_key);
-  let entry = loader_cache.get::<LoaderCacheEntry>(cache_key.clone(), Some(etag.clone()), None);
+  let entry = loader_cache.get::<LoaderCacheEntry>(cache_key.clone(), Some(etag.clone()));
   context
     .context
     .loader_cache_counters

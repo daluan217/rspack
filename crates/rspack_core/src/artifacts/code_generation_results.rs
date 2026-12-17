@@ -14,8 +14,8 @@ use rustc_hash::FxHashMap as HashMap;
 use crate::{
   ArchivedCodeGenerationDataConcatenationScopeOutput, ArtifactExt, AssetInfo, BindingCell,
   ChunkInitFragments, CodeGenerationDataConcatenationScopeOutput, ConcatenationScope,
-  ModuleIdentifier, RuntimeGlobals, RuntimeMode, RuntimeNames, RuntimeSpec, RuntimeSpecMap,
-  SourceType, incremental::IncrementalPasses,
+  ModuleIdentifier, RuntimeGlobals, RuntimeNames, RuntimeSpec, RuntimeSpecMap, SourceType,
+  incremental::IncrementalPasses,
 };
 
 #[cacheable]
@@ -383,6 +383,9 @@ impl CodeGenerationResultBuilder {
 #[derive(Debug, Default)]
 pub struct CodeGenerationResults {
   map: IdentifierMap<RuntimeSpecMap<BindingCell<CodeGenerationResult>>>,
+  /// The runtime names the stored runtimes belong to, kept so lookups that only
+  /// have the results can still resolve a runtime name.
+  runtime_names: Option<Arc<RuntimeNames>>,
 }
 
 impl ArtifactExt for CodeGenerationResults {
@@ -390,6 +393,13 @@ impl ArtifactExt for CodeGenerationResults {
 }
 
 impl CodeGenerationResults {
+  pub fn new(runtime_names: Arc<RuntimeNames>) -> Self {
+    Self {
+      map: Default::default(),
+      runtime_names: Some(runtime_names),
+    }
+  }
+
   pub fn is_empty(&self) -> bool {
     self.map.is_empty()
   }
@@ -514,18 +524,8 @@ impl CodeGenerationResults {
   }
 
   /// The runtime names the stored runtimes belong to.
-  ///
-  /// Runtime specs carry their runtime names, so the artifact can hand them out
-  /// to callers that only have the results.
   pub fn runtime_names(&self) -> Option<&Arc<RuntimeNames>> {
-    self.map.values().find_map(|map| match map.mode {
-      RuntimeMode::Empty => None,
-      RuntimeMode::SingleEntry => map
-        .single_runtime
-        .as_ref()
-        .and_then(RuntimeSpec::runtime_names),
-      RuntimeMode::Map => map.map.keys().next().and_then(RuntimeSpec::runtime_names),
-    })
+    self.runtime_names.as_ref()
   }
 }
 

@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use super::*;
 use crate::{
   CacheValue, ConcatenatedModule, Etag, ModuleCodeGenerationContext, MultiItemCache,
-  cache::namespace, compilation::pass::PassExt, get_runtime_key, logger::Logger,
+  cache::namespace, compilation::pass::PassExt, logger::Logger,
 };
 
 pub struct CodeGenerationPass;
@@ -56,7 +56,8 @@ async fn code_generation_pass_impl(compilation: &mut Compilation) -> Result<()> 
     ));
     modules
   } else {
-    *compilation.code_generation_results = Default::default();
+    *compilation.code_generation_results =
+      CodeGenerationResults::new(compilation.runtime_names.clone());
     compilation
       .get_module_graph()
       .modules_keys()
@@ -147,9 +148,11 @@ async fn code_generation_modules(
 
     let mut map: HashMap<RspackHashDigest, CodeGenerationJob> = HashMap::default();
     map.insert(first_hash.clone(), first_job);
-    // Deduplicate runtimes per module, reusing the set's allocation across modules.
+    // Deduplicate runtimes per module by their bitmap, not by the joined display
+    // key: `{a, b}` and `{a_b}` share the display key but are different runtimes.
+    // The set's allocation is reused across modules.
     seen_runtimes.clear();
-    seen_runtimes.insert(get_runtime_key(first_runtime));
+    seen_runtimes.insert(first_runtime.bits());
     for runtime in runtimes {
       // Taps can have side effects or fail even when the job is shared.
       let scope = if has_scope_taps {
@@ -157,7 +160,7 @@ async fn code_generation_modules(
       } else {
         None
       };
-      if !seen_runtimes.insert(get_runtime_key(runtime)) {
+      if !seen_runtimes.insert(runtime.bits()) {
         continue;
       }
       let hash = ChunkGraph::get_module_hash(compilation, module, runtime)
@@ -239,11 +242,11 @@ async fn code_generation_modules(
           let etag = Etag::from(job.hash.encoded());
           let items = MultiItemCache::new(job.runtimes.iter().map(|runtime| {
             cache.get_item_cache(
-              &format!("{}|{}", job.module, get_runtime_key(runtime)),
+              &format!("{}|{}", job.module, runtime.identity_key()),
               Some(etag.clone()),
             )
           }));
-          if let Some(cached) = items.get::<CodeGenerationResult>(Some(&this.runtime_names)) {
+          if let Some(cached) = items.get::<CodeGenerationResult>() {
             cache.record_reuse();
             Ok((*cached).clone())
           } else {

@@ -298,7 +298,7 @@ async fn process_assets(&self, compilation: &mut Compilation) -> Result<()> {
           (cache, cache.get_item_cache(asset_filename, Some(etag)))
         });
         if let Some((cache, item)) = &cache_item
-          && let Some(cached) = item.get::<CachedMinimizeEntry>(None)
+          && let Some(cached) = item.get::<CachedMinimizeEntry>()
         {
           cache.record_reuse();
           original.set_source(Some(cached.source.clone()));

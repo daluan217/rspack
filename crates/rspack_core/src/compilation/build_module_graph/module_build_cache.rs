@@ -53,7 +53,7 @@ impl ModuleBuildCache {
     };
     let Some(result) = self
       .cache
-      .get::<ModuleBuildResult>(identifier.as_str(), etag, None)
+      .get::<ModuleBuildResult>(identifier.as_str(), etag)
     else {
       return Ok(false);
     };
