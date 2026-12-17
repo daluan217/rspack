@@ -365,9 +365,10 @@ pub struct RuntimeSpec {
   #[cfg_attr(allocative, allocative(skip))]
   runtime_names: Option<Arc<RuntimeNames>>,
   bits: TinyBitSet,
-  /// Lazily built canonical key: the runtime names sorted by name and joined
-  /// with `_`. Only needed when a spec is used as an external key (module
-  /// hashes, cache keys, runtime ids).
+  /// Lazily built display key: the runtime names sorted by name and joined with
+  /// `_`. Used where the joined form is the contract (filenames, runtime ids,
+  /// the JS-facing runtime maps); keys that must not collide use
+  /// [`RuntimeSpec::identity_key`].
   #[cfg_attr(allocative, allocative(skip))]
   key: OnceCell<RuntimeKey>,
 }
@@ -423,8 +424,10 @@ impl std::cmp::Eq for RuntimeSpec {}
 
 impl RspackHash for RuntimeSpec {
   fn hash(&self, state: &mut RspackHasher) {
-    // Hash the canonical key so hashes stay stable across processes.
-    RspackHash::hash(self.as_str(), state);
+    // Hash the unambiguous encoding so hashes stay stable across processes and
+    // `{a, b}` does not collide with `{a_b}`. For names without `_` or `\` it is
+    // the same input as `as_str`.
+    RspackHash::hash(self.identity_key().as_str(), state);
   }
 }
 
@@ -653,7 +656,9 @@ impl RuntimeSpec {
   /// `_` inside a name escaped by `\` and the names joined with `_`.
   ///
   /// Unlike [`RuntimeSpec::as_str`], `{a, b}` and `{a_b}` do not collide. Names
-  /// without `_` or `\` encode to the same string as `as_str`.
+  /// without `_` or `\` encode to the same string as `as_str`. Used wherever a
+  /// string has to identify the runtime set: cache keys, runtime module
+  /// identifiers and [`RspackHash`] for [`RuntimeSpec`].
   pub fn identity_key(&self) -> SmolStr {
     let mut key = SmolStrBuilder::new();
     for (index, name) in self.iter().enumerate() {

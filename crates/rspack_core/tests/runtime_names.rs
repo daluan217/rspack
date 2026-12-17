@@ -1,8 +1,9 @@
 //! Runtime specs resolve their names through the compilation's runtime names.
 
-use std::sync::Arc;
+use std::{cmp::Ordering, sync::Arc};
 
-use rspack_core::{RuntimeNameId, RuntimeNames, RuntimeSpec, cache::CacheCodec};
+use rspack_core::{RuntimeNameId, RuntimeNames, RuntimeSpec, cache::CacheCodec, compare_runtime};
+use rspack_hash::{HashFunction, RspackHash, RspackHasher};
 
 #[test]
 fn runtime_names_are_ordered_by_name() {
@@ -67,4 +68,27 @@ fn cacheable_roundtrip_interns_into_the_context_names() {
 
   // Without runtime names the cached names cannot be interned.
   assert!(codec.decode::<RuntimeSpec>(&bytes, None).is_err());
+}
+
+#[test]
+fn identity_key_separates_names_with_underscores() {
+  let runtime_names = Arc::new(RuntimeNames::new());
+  let pair = RuntimeSpec::from_names(&runtime_names, ["a", "b"]);
+  let single = RuntimeSpec::from_name(&runtime_names, "a_b");
+
+  // The joined display key cannot tell the two sets apart.
+  assert_eq!(pair.as_str(), "a_b");
+  assert_eq!(single.as_str(), "a_b");
+
+  assert_eq!(pair.identity_key(), "a_b");
+  assert_eq!(single.identity_key(), "a\\_b");
+  assert_ne!(pair, single);
+  assert_ne!(compare_runtime(&pair, &single), Ordering::Equal);
+
+  let hash = |spec: &RuntimeSpec| {
+    let mut hasher = RspackHasher::new(&HashFunction::Xxhash64);
+    RspackHash::hash(spec, &mut hasher);
+    hasher.finish()
+  };
+  assert_ne!(hash(&pair), hash(&single));
 }
