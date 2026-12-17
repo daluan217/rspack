@@ -375,25 +375,35 @@ impl ChunkGraph {
           module_identifier.hash(&mut hasher);
         }
         visited_modules.insert(*module_identifier);
-        let runtime_names = runtime.and_then(|runtime| runtime.runtime_names().cloned());
-        for_each_runtime(
-          runtime,
-          |runtime| {
-            let runtime = match (runtime, runtime_names.as_ref()) {
-              (Some(id), Some(runtime_names)) => Some(RuntimeSpec::from_id(runtime_names, id)),
-              _ => None,
-            };
-            let active_state = connection.active_state(
-              mg,
-              runtime.as_ref(),
-              mg_cache,
-              side_effects_state_artifact,
-              &compilation.exports_info_artifact,
+        let mut hash_connection_state = |runtime: Option<&RuntimeSpec>| {
+          let active_state = connection.active_state(
+            mg,
+            runtime,
+            mg_cache,
+            side_effects_state_artifact,
+            &compilation.exports_info_artifact,
+          );
+          active_state.hash(&mut hasher);
+        };
+        match runtime {
+          None => hash_connection_state(None),
+          Some(runtime) if runtime.is_empty() => {}
+          Some(runtime) if runtime.len() == 1 => hash_connection_state(Some(runtime)),
+          Some(runtime) => {
+            let runtime_names = runtime.runtime_names().cloned();
+            for_each_runtime(
+              Some(runtime),
+              |id| {
+                let runtime = match (id, runtime_names.as_ref()) {
+                  (Some(id), Some(runtime_names)) => Some(RuntimeSpec::from_id(runtime_names, id)),
+                  _ => None,
+                };
+                hash_connection_state(runtime.as_ref());
+              },
+              true,
             );
-            active_state.hash(&mut hasher);
-          },
-          true,
-        );
+          }
+        }
         Some(module_identifier)
       })
       .collect::<Vec<_>>();

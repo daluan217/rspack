@@ -84,6 +84,7 @@ impl TinyBitSet {
     }
   }
 
+  #[inline]
   pub fn contains(&self, index: usize) -> bool {
     match &self.0 {
       TinyBitSetRepr::Tiny(bits) => index < TINY_BITS && (bits >> index) & 1 == 1,
@@ -93,6 +94,7 @@ impl TinyBitSet {
   }
 
   /// The number of set bits.
+  #[inline]
   pub fn len(&self) -> usize {
     match &self.0 {
       TinyBitSetRepr::Tiny(bits) => bits.count_ones() as usize,
@@ -101,6 +103,7 @@ impl TinyBitSet {
     }
   }
 
+  #[inline]
   pub fn is_empty(&self) -> bool {
     match &self.0 {
       TinyBitSetRepr::Tiny(bits) => *bits == 0,
@@ -110,12 +113,25 @@ impl TinyBitSet {
   }
 
   /// Iterates the set bits in ascending order.
+  #[inline]
   pub fn iter(&self) -> TinyBitSetIter<'_> {
-    TinyBitSetIter(match &self.0 {
-      TinyBitSetRepr::Tiny(bits) => TinyBitSetIterRepr::Tiny(*bits),
-      TinyBitSetRepr::Single(single) => TinyBitSetIterRepr::Single(Some(*single)),
-      TinyBitSetRepr::Heap(set) => TinyBitSetIterRepr::Heap(set.ones()),
-    })
+    match &self.0 {
+      TinyBitSetRepr::Tiny(bits) => TinyBitSetIter {
+        bits: *bits,
+        base: 0,
+        blocks: [].iter(),
+      },
+      TinyBitSetRepr::Single(single) => TinyBitSetIter {
+        bits: 1,
+        base: *single as usize,
+        blocks: [].iter(),
+      },
+      TinyBitSetRepr::Heap(set) => TinyBitSetIter {
+        bits: 0,
+        base: 0usize.wrapping_sub(usize::BITS as usize),
+        blocks: set.as_slice().iter(),
+      },
+    }
   }
 
   pub fn union(&self, other: &Self) -> Self {
@@ -391,29 +407,32 @@ fn heap_contains(set: &FixedBitSet, index: usize) -> bool {
   index < set.len() && set.contains(index)
 }
 
-pub struct TinyBitSetIter<'a>(TinyBitSetIterRepr<'a>);
-
-enum TinyBitSetIterRepr<'a> {
-  Tiny(u64),
-  Single(Option<u32>),
-  Heap(fixedbitset::Ones<'a>),
+pub struct TinyBitSetIter<'a> {
+  /// The remaining bits of the current word. A single bit outside the inline
+  /// `u64` range is stored as `1` with its index in `base`.
+  bits: u64,
+  /// The index of bit 0 in `bits`.
+  base: usize,
+  /// Heap words for the multi-word representation.
+  blocks: core::slice::Iter<'a, usize>,
 }
 
 impl Iterator for TinyBitSetIter<'_> {
   type Item = usize;
 
+  #[inline]
   fn next(&mut self) -> Option<Self::Item> {
-    match &mut self.0 {
-      TinyBitSetIterRepr::Tiny(bits) => {
-        if *bits == 0 {
-          return None;
-        }
-        let bit = bits.trailing_zeros() as usize;
-        *bits &= *bits - 1;
-        Some(bit)
+    loop {
+      if self.bits != 0 {
+        let bit = self.bits.trailing_zeros() as usize;
+        self.bits &= self.bits - 1;
+        return Some(self.base + bit);
       }
-      TinyBitSetIterRepr::Single(single) => single.take().map(|single| single as usize),
-      TinyBitSetIterRepr::Heap(ones) => ones.next(),
+      let &block = self.blocks.next()?;
+      self.base = self.base.wrapping_add(usize::BITS as usize);
+      if block != 0 {
+        self.bits = block as u64;
+      }
     }
   }
 }

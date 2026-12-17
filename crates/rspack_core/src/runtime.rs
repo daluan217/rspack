@@ -23,6 +23,18 @@ use smol_str::{SmolStr, SmolStrBuilder};
 
 use crate::{EntryOptions, EntryRuntime, TinyBitSet};
 
+/// Runtime names are a small set; a compact insertion sort avoids pulling the
+/// large generic `slice::sort_unstable_by` networks into the binary.
+fn sort_small_by<T>(items: &mut [T], mut compare: impl FnMut(&T, &T) -> Ordering) {
+  for i in 1..items.len() {
+    let mut j = i;
+    while j > 0 && compare(&items[j - 1], &items[j]) == Ordering::Greater {
+      items.swap(j - 1, j);
+      j -= 1;
+    }
+  }
+}
+
 /// A dense id for a runtime name, scoped to the [`RuntimeNames`] that handed
 /// it out.
 ///
@@ -144,6 +156,13 @@ impl FrozenRuntimeNameInterner {
       .map_or_default(|(name, _)| name.clone())
   }
 
+  fn name_str(&self, id: RuntimeNameId) -> &str {
+    self
+      .names
+      .get_index(id.index())
+      .map_or("", |(name, _)| name.as_str())
+  }
+
   fn get(&self, name: &str) -> Option<RuntimeNameId> {
     self.names.get(name).copied()
   }
@@ -201,6 +220,36 @@ pub struct RuntimeNames {
   /// published after the last of them finishes, so a child compilation cannot
   /// freeze the names its parent is still collecting.
   collectors: AtomicUsize,
+}
+
+/// A phase transition applied through [`RuntimeNames::update_phase`].
+#[derive(Clone, Copy)]
+enum PhaseUpdate<'a> {
+  Intern(&'a str),
+  BeginCollection,
+  EndCollection,
+}
+
+impl PhaseUpdate<'_> {
+  // Keep the shared phase transition one non-generic function instead of
+  // inlining it into every `ArcSwap::rcu` closure.
+  #[inline(never)]
+  fn apply(self, phase: &Arc<RuntimeNamePhase>) -> Arc<RuntimeNamePhase> {
+    match (self, &**phase) {
+      (PhaseUpdate::Intern(name), RuntimeNamePhase::Frozen(frozen))
+        if frozen.get(name).is_none() =>
+      {
+        Arc::new(RuntimeNamePhase::Frozen(frozen.with_interned(name)))
+      }
+      (PhaseUpdate::BeginCollection, RuntimeNamePhase::Frozen(frozen)) => Arc::new(
+        RuntimeNamePhase::Collecting(RuntimeNameInterner::unfreeze(frozen)),
+      ),
+      (PhaseUpdate::EndCollection, RuntimeNamePhase::Collecting(interner)) => {
+        Arc::new(RuntimeNamePhase::Frozen(interner.freeze()))
+      }
+      _ => phase.clone(),
+    }
+  }
 }
 
 impl Default for RuntimeNames {
@@ -286,12 +335,7 @@ impl RuntimeNames {
       }
       // A name interned after the freeze is missing from the snapshot; publish
       // a new snapshot that includes it.
-      self.phase.rcu(|phase| match &**phase {
-        RuntimeNamePhase::Frozen(frozen) if frozen.get(name).is_none() => {
-          Arc::new(RuntimeNamePhase::Frozen(frozen.with_interned(name)))
-        }
-        _ => phase.clone(),
-      });
+      self.update_phase(PhaseUpdate::Intern(name));
     }
   }
 
@@ -323,12 +367,7 @@ impl RuntimeNames {
         .write()
         .unwrap_or_else(PoisonError::into_inner);
       if self.collectors.fetch_add(1, AtomicOrdering::Relaxed) == 0 {
-        self.phase.rcu(|phase| match &**phase {
-          RuntimeNamePhase::Collecting(_) => phase.clone(),
-          RuntimeNamePhase::Frozen(frozen) => Arc::new(RuntimeNamePhase::Collecting(
-            RuntimeNameInterner::unfreeze(frozen),
-          )),
-        });
+        self.update_phase(PhaseUpdate::BeginCollection);
       }
     }
     RuntimeNamesCollection {
@@ -347,56 +386,140 @@ impl RuntimeNames {
     if self.collectors.fetch_sub(1, AtomicOrdering::Relaxed) != 1 {
       return;
     }
-    self.phase.rcu(|phase| match &**phase {
-      RuntimeNamePhase::Frozen(_) => phase.clone(),
-      RuntimeNamePhase::Collecting(interner) => {
-        Arc::new(RuntimeNamePhase::Frozen(interner.freeze()))
-      }
-    });
+    self.update_phase(PhaseUpdate::EndCollection);
+  }
+
+  /// Applies a phase transition through a single `ArcSwap::rcu` call site so
+  /// the update closure is only monomorphized once.
+  fn update_phase(&self, update: PhaseUpdate<'_>) {
+    self.phase.rcu(|phase| update.apply(phase));
   }
 
   /// The ids set in `bits`, together with their names, ordered by name.
   fn named_ids(&self, bits: &TinyBitSet) -> SmallVec<[(SmolStr, RuntimeNameId); 4]> {
     let phase = self.phase.load();
-    let mut named: SmallVec<[(SmolStr, RuntimeNameId); 4]> = bits
-      .iter()
-      .map(|index| {
-        let id = RuntimeNameId::from_index(index);
-        let name = match &**phase {
-          RuntimeNamePhase::Collecting(interner) => interner.name(id),
-          RuntimeNamePhase::Frozen(frozen) => frozen.name(id),
-        };
-        (name, id)
-      })
-      .collect();
+    let mut named: SmallVec<[(SmolStr, RuntimeNameId); 4]> = SmallVec::new();
+    for index in bits.iter() {
+      let id = RuntimeNameId::from_index(index);
+      let name = match &**phase {
+        RuntimeNamePhase::Collecting(interner) => interner.name(id),
+        RuntimeNamePhase::Frozen(frozen) => frozen.name(id),
+      };
+      named.push((name, id));
+    }
     if named.len() > 1 {
-      named.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+      sort_small_by(&mut named, |a, b| a.0.cmp(&b.0));
     }
     named
   }
 
   /// The ids set in `bits`, ordered by name instead of by id.
   fn sorted_ids(&self, bits: &TinyBitSet) -> SmallVec<[RuntimeNameId; 4]> {
-    self.named_ids(bits).into_iter().map(|(_, id)| id).collect()
+    let mut ids: SmallVec<[RuntimeNameId; 4]> = SmallVec::new();
+    for index in bits.iter() {
+      ids.push(RuntimeNameId::from_index(index));
+    }
+    if ids.len() <= 1 {
+      return ids;
+    }
+    match &**self.phase.load() {
+      RuntimeNamePhase::Frozen(frozen) => {
+        sort_small_by(&mut ids, |a, b| {
+          frozen.name_str(*a).cmp(frozen.name_str(*b))
+        });
+        ids
+      }
+      RuntimeNamePhase::Collecting(_) => {
+        let mut ids = SmallVec::new();
+        for (_, id) in self.named_ids(bits) {
+          ids.push(id);
+        }
+        ids
+      }
+    }
   }
 
-  /// The canonical key of a runtime bitmap: its names sorted by name and joined
-  /// with `_`.
-  fn key_of_bits(&self, bits: &TinyBitSet) -> RuntimeKey {
-    let named = self.named_ids(bits);
-    match named.len() {
-      0 => RuntimeKey::default(),
-      1 => named[0].0.clone(),
-      _ => {
-        let mut key = SmolStrBuilder::new();
-        for (index, (name, _)) in named.iter().enumerate() {
-          if index > 0 {
-            key.push('_');
-          }
-          key.push_str(name.as_str());
-        }
-        key.finish()
+  /// The display and identity keys of a runtime bitmap.
+  fn keys_for_bits(&self, bits: &TinyBitSet) -> RuntimeSpecKeys {
+    let ids = self.sorted_ids(bits);
+    if ids.is_empty() {
+      return RuntimeSpecKeys::default();
+    }
+    let phase = self.phase.load();
+    match &**phase {
+      RuntimeNamePhase::Frozen(frozen) => {
+        Self::keys_from_names(ids.iter().map(|id| frozen.name_str(*id)))
       }
+      RuntimeNamePhase::Collecting(interner) => {
+        let mut names: SmallVec<[SmolStr; 4]> = SmallVec::new();
+        for id in ids.iter() {
+          names.push(interner.name(*id));
+        }
+        Self::keys_from_names(names.iter().map(|name| name.as_str()))
+      }
+    }
+  }
+
+  fn keys_from_names<'a>(names: impl Iterator<Item = &'a str> + Clone) -> RuntimeSpecKeys {
+    let mut display = SmolStrBuilder::new();
+    let mut needs_identity = false;
+    for (index, name) in names.clone().enumerate() {
+      if index > 0 {
+        display.push('_');
+      }
+      if name.is_empty() || name.bytes().any(|b| b == b'_' || b == b'\\') {
+        needs_identity = true;
+      }
+      display.push_str(name);
+    }
+    let display = display.finish();
+    if !needs_identity {
+      return RuntimeSpecKeys {
+        display,
+        identity: None,
+      };
+    }
+
+    let mut identity = SmolStrBuilder::new();
+    for (index, name) in names.enumerate() {
+      if index > 0 {
+        identity.push('_');
+      }
+      if name.is_empty() {
+        // An empty name needs its own encoding so `{""}` does not collide with
+        // the empty runtime set, whose key is the empty string.
+        identity.push_str("\\0");
+        continue;
+      }
+      for c in name.chars() {
+        if c == '_' || c == '\\' {
+          identity.push('\\');
+        }
+        identity.push(c);
+      }
+    }
+    RuntimeSpecKeys {
+      display,
+      identity: Some(Box::new(identity.finish())),
+    }
+  }
+}
+
+/// The lazily built string keys of a [`RuntimeSpec`].
+///
+/// `identity` is only stored when it differs from the display key, i.e. when a
+/// runtime name is empty or contains `_` or `\`.
+#[derive(Debug, Clone, Default)]
+struct RuntimeSpecKeys {
+  display: RuntimeKey,
+  identity: Option<Box<SmolStr>>,
+}
+
+impl RuntimeSpecKeys {
+  fn identity(&self) -> &str {
+    match &self.identity {
+      Some(identity) => identity.as_str(),
+      None => self.display.as_str(),
     }
   }
 }
@@ -410,27 +533,22 @@ pub struct RuntimeSpec {
   #[cfg_attr(allocative, allocative(skip))]
   runtime_names: Option<Arc<RuntimeNames>>,
   bits: TinyBitSet,
-  /// Lazily built display key: the runtime names sorted by name and joined with
-  /// `_`. Used where the joined form is the contract (filenames, runtime ids,
-  /// the JS-facing runtime maps); keys that must not collide use
-  /// [`RuntimeSpec::identity_key`].
-  #[cfg_attr(allocative, allocative(skip))]
-  key: OnceCell<RuntimeKey>,
-  /// Lazily built unambiguous key, cached so per-module lookups over the same
-  /// chunk runtime do not re-sort its names. Always kept in sync with `bits`
+  /// Lazily built display and identity keys. Cached together so the names are
+  /// resolved and sorted at most once per spec; always kept in sync with `bits`
   /// by invalidating it on `extend`.
   #[cfg_attr(allocative, allocative(skip))]
-  identity: OnceCell<SmolStr>,
+  keys: OnceCell<RuntimeSpecKeys>,
 }
 
 impl std::fmt::Display for RuntimeSpec {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     let mut iter = self.iter();
     if let Some(first) = iter.next() {
-      write!(f, "{first}")?;
+      f.write_str(first.as_str())?;
     }
     for runtime in iter {
-      write!(f, ",{runtime}")?;
+      f.write_str(",")?;
+      f.write_str(runtime.as_str())?;
     }
     Ok(())
   }
@@ -564,8 +682,7 @@ impl RuntimeSpec {
     Self {
       runtime_names,
       bits,
-      key: OnceCell::new(),
-      identity: OnceCell::new(),
+      keys: OnceCell::new(),
     }
   }
 
@@ -574,12 +691,16 @@ impl RuntimeSpec {
     Self {
       runtime_names,
       bits,
-      key: OnceCell::new(),
-      identity: OnceCell::new(),
+      keys: OnceCell::new(),
     }
   }
 
   pub fn from_runtimes<'a>(runtimes: impl IntoIterator<Item = &'a RuntimeSpec>) -> Self {
+    let mut runtimes = runtimes.into_iter();
+    Self::from_runtimes_iter(&mut runtimes)
+  }
+
+  fn from_runtimes_iter<'a>(runtimes: &mut dyn Iterator<Item = &'a RuntimeSpec>) -> Self {
     let mut bits = TinyBitSet::default();
     let mut runtime_names = None;
     for runtime in runtimes {
@@ -657,6 +778,7 @@ impl RuntimeSpec {
   /// Ids are handed out in interning order, which depends on the order modules
   /// happened to be parsed, so this order is not stable across processes. Use
   /// [`RuntimeSpec::sorted_ids`] when the order is observable.
+  #[inline]
   pub fn ids(&self) -> impl Iterator<Item = RuntimeNameId> + '_ {
     self.bits.iter().map(RuntimeNameId::from_index)
   }
@@ -670,10 +792,12 @@ impl RuntimeSpec {
     ids.into_iter()
   }
 
+  #[inline]
   pub fn len(&self) -> usize {
     self.bits.len()
   }
 
+  #[inline]
   pub fn is_empty(&self) -> bool {
     self.bits.is_empty()
   }
@@ -686,23 +810,19 @@ impl RuntimeSpec {
       .is_some_and(|id| self.bits.contains(id.index()))
   }
 
+  #[inline]
   pub fn contains_id(&self, id: RuntimeNameId) -> bool {
     self.bits.contains(id.index())
   }
 
   /// The runtime names of this spec, ordered by name.
   pub fn iter(&self) -> impl Iterator<Item = SmolStr> + use<> {
-    let names: SmallVec<[SmolStr; 4]> =
-      self
-        .runtime_names
-        .as_deref()
-        .map_or_default(|runtime_names| {
-          runtime_names
-            .named_ids(&self.bits)
-            .into_iter()
-            .map(|(name, _)| name)
-            .collect()
-        });
+    let mut names: SmallVec<[SmolStr; 4]> = SmallVec::new();
+    if let Some(runtime_names) = self.runtime_names.as_deref() {
+      for (name, _) in runtime_names.named_ids(&self.bits) {
+        names.push(name);
+      }
+    }
     names.into_iter()
   }
 
@@ -725,8 +845,7 @@ impl RuntimeSpec {
     }
     // Extending is rare compared to reading the cached keys; invalidating them
     // unconditionally avoids scanning a heap bitmap just to detect a change.
-    self.key = OnceCell::new();
-    self.identity = OnceCell::new();
+    self.keys = OnceCell::new();
   }
 
   pub fn union(&self, other: &Self) -> Self {
@@ -844,7 +963,7 @@ impl RuntimeSpec {
   }
 
   pub fn as_str(&self) -> &str {
-    self.key().as_str()
+    self.keys().display.as_str()
   }
 
   /// An unambiguous encoding of the runtime names: sorted by name, with `\` and
@@ -855,38 +974,19 @@ impl RuntimeSpec {
   /// string has to identify the runtime set: cache keys, runtime module
   /// identifiers and [`RspackHash`] for [`RuntimeSpec`].
   pub fn identity_key(&self) -> &str {
-    self
-      .identity
-      .get_or_init(|| {
-        let mut key = SmolStrBuilder::new();
-        for (index, name) in self.iter().enumerate() {
-          if index > 0 {
-            key.push('_');
-          }
-          if name.is_empty() {
-            // An empty name needs its own encoding so `{""}` does not collide
-            // with the empty runtime set, whose key is the empty string.
-            key.push_str("\\0");
-            continue;
-          }
-          for c in name.chars() {
-            if c == '_' || c == '\\' {
-              key.push('\\');
-            }
-            key.push(c);
-          }
-        }
-        key.finish()
-      })
-      .as_str()
+    self.keys().identity()
   }
 
   fn key(&self) -> &RuntimeKey {
+    &self.keys().display
+  }
+
+  fn keys(&self) -> &RuntimeSpecKeys {
     self
-      .key
+      .keys
       .get_or_init(|| match self.runtime_names.as_deref() {
-        Some(runtime_names) => runtime_names.key_of_bits(&self.bits),
-        None => RuntimeKey::default(),
+        Some(runtime_names) => runtime_names.keys_for_bits(&self.bits),
+        None => RuntimeSpecKeys::default(),
       })
   }
 }
@@ -974,6 +1074,16 @@ pub fn merge_runtime(a: &RuntimeSpec, b: &RuntimeSpec) -> RuntimeSpec {
 pub fn filter_runtime(
   runtime: Option<&RuntimeSpec>,
   filter: impl Fn(Option<&RuntimeSpec>) -> bool,
+) -> RuntimeCondition {
+  filter_runtime_with(runtime, &filter)
+}
+
+/// Shared implementation of [`filter_runtime`], outlined so the closure is not
+/// monomorphized into every call site.
+#[inline(never)]
+fn filter_runtime_with(
+  runtime: Option<&RuntimeSpec>,
+  filter: &dyn Fn(Option<&RuntimeSpec>) -> bool,
 ) -> RuntimeCondition {
   match runtime {
     None => RuntimeCondition::Boolean(filter(None)),
@@ -1086,112 +1196,200 @@ pub fn get_runtime_key(runtime: &RuntimeSpec) -> &RuntimeKey {
 /// order and, unlike the joined display key, distinguishes `{a, b}` from
 /// `{a_b}`.
 pub fn compare_runtime(a: &RuntimeSpec, b: &RuntimeSpec) -> Ordering {
+  if a == b {
+    return Ordering::Equal;
+  }
+  let ordering = a.as_str().cmp(b.as_str());
+  if ordering != Ordering::Equal {
+    return ordering;
+  }
+  // The display key is ambiguous when a name contains `_` or `\`; compare the
+  // sorted names as a fallback so distinct sets never compare equal.
   a.iter().cmp(b.iter())
 }
 
-#[derive(Default, Clone, Debug, PartialEq, Eq)]
-pub struct RuntimeSpecMap<T> {
-  pub mode: RuntimeMode,
-  pub map: FxHashMap<RuntimeSpec, T>,
-  pub single_runtime: Option<RuntimeSpec>,
-  pub single_value: Option<T>,
+#[derive(Clone, Debug, Default)]
+#[allow(clippy::mutable_key_type)]
+pub enum RuntimeSpecMap<T> {
+  #[default]
+  Empty,
+  SingleEntry {
+    runtime: RuntimeSpec,
+    value: T,
+  },
+  Map {
+    index: FxHashMap<RuntimeSpec, u32>,
+    values: Vec<T>,
+  },
 }
 
+impl<T: PartialEq> PartialEq for RuntimeSpecMap<T> {
+  fn eq(&self, other: &Self) -> bool {
+    match (self, other) {
+      (RuntimeSpecMap::Empty, RuntimeSpecMap::Empty) => true,
+      (
+        RuntimeSpecMap::SingleEntry {
+          runtime: a_runtime,
+          value: a_value,
+        },
+        RuntimeSpecMap::SingleEntry {
+          runtime: b_runtime,
+          value: b_value,
+        },
+      ) => a_runtime == b_runtime && a_value == b_value,
+      (
+        RuntimeSpecMap::Map {
+          index: a_index,
+          values: a_values,
+        },
+        RuntimeSpecMap::Map {
+          index: b_index,
+          values: b_values,
+        },
+      ) => {
+        a_index.len() == b_index.len()
+          && a_index.iter().all(|(runtime, a_slot)| {
+            let Some(&b_slot) = b_index.get(runtime) else {
+              return false;
+            };
+            a_values[*a_slot as usize] == b_values[b_slot as usize]
+          })
+      }
+      _ => false,
+    }
+  }
+}
+
+impl<T: Eq> Eq for RuntimeSpecMap<T> {}
+
+#[allow(clippy::mutable_key_type)]
 impl<T> RuntimeSpecMap<T> {
   pub fn new() -> Self {
-    Self {
-      mode: RuntimeMode::Empty,
-      map: Default::default(),
-      single_runtime: None,
-      single_value: None,
-    }
+    Self::Empty
   }
 
   pub fn size(&self) -> usize {
-    let mode = self.mode as usize;
-
-    if mode <= 1 { mode } else { self.map.len() }
+    match self {
+      RuntimeSpecMap::Empty => 0,
+      RuntimeSpecMap::SingleEntry { .. } => 1,
+      RuntimeSpecMap::Map { values, .. } => values.len(),
+    }
   }
 
   pub fn get(&self, runtime: &RuntimeSpec) -> Option<&T> {
-    match self.mode {
-      RuntimeMode::Empty => None,
-      RuntimeMode::SingleEntry => {
-        if let Some(single_runtime) = self.single_runtime.as_ref()
-          && is_runtime_equal(single_runtime, runtime)
-        {
-          self.single_value.as_ref()
+    match self {
+      RuntimeSpecMap::Empty => None,
+      RuntimeSpecMap::SingleEntry {
+        runtime: single_runtime,
+        value,
+      } => {
+        if is_runtime_equal(single_runtime, runtime) {
+          Some(value)
         } else {
           None
         }
       }
-      RuntimeMode::Map => self.map.get(runtime),
+      RuntimeSpecMap::Map { index, values } => {
+        index.get(runtime).map(|&slot| &values[slot as usize])
+      }
     }
   }
 
   pub fn get_mut(&mut self, runtime: &RuntimeSpec) -> Option<&mut T> {
-    match self.mode {
-      RuntimeMode::Empty => None,
-      RuntimeMode::SingleEntry => {
-        if let Some(single_runtime) = self.single_runtime.as_ref()
-          && is_runtime_equal(single_runtime, runtime)
-        {
-          self.single_value.as_mut()
+    match self {
+      RuntimeSpecMap::Empty => None,
+      RuntimeSpecMap::SingleEntry {
+        runtime: single_runtime,
+        value,
+      } => {
+        if is_runtime_equal(single_runtime, runtime) {
+          Some(value)
         } else {
           None
         }
       }
-      RuntimeMode::Map => self.map.get_mut(runtime),
+      RuntimeSpecMap::Map { index, values } => {
+        index.get(runtime).map(|&slot| &mut values[slot as usize])
+      }
     }
   }
 
   pub fn set(&mut self, runtime: RuntimeSpec, value: T) {
-    match self.mode {
-      RuntimeMode::Empty => {
-        self.mode = RuntimeMode::SingleEntry;
-        self.single_runtime = Some(runtime);
-        self.single_value = Some(value);
-      }
-      RuntimeMode::SingleEntry => {
-        if let Some(single_runtime) = self.single_runtime.as_ref()
-          && is_runtime_equal(single_runtime, &runtime)
-        {
-          self.single_value = Some(value);
-        } else {
-          self.mode = RuntimeMode::Map;
+    if let RuntimeSpecMap::Empty = self {
+      *self = RuntimeSpecMap::SingleEntry { runtime, value };
+      return;
+    }
+    if let RuntimeSpecMap::SingleEntry {
+      runtime: single_runtime,
+      value: single_value,
+    } = self
+      && is_runtime_equal(single_runtime, &runtime)
+    {
+      *single_value = value;
+      return;
+    }
 
-          let single_runtime = self
-            .single_runtime
-            .take()
-            .expect("Expected single runtime exists");
-          let single_value = self
-            .single_value
-            .take()
-            .expect("Expected single value exists");
+    if let RuntimeSpecMap::SingleEntry { .. } = self {
+      let old = std::mem::replace(self, RuntimeSpecMap::Empty);
+      let RuntimeSpecMap::SingleEntry {
+        runtime: single_runtime,
+        value: single_value,
+      } = old
+      else {
+        unreachable!()
+      };
+      let mut index = FxHashMap::default();
+      index.insert(single_runtime, 0);
+      index.insert(runtime, 1);
+      *self = RuntimeSpecMap::Map {
+        index,
+        values: vec![single_value, value],
+      };
+      return;
+    }
 
-          self.map.insert(single_runtime, single_value);
-          self.map.insert(runtime, value);
+    if let RuntimeSpecMap::Map { index, values } = self {
+      match index.entry(runtime) {
+        hash_map::Entry::Occupied(entry) => {
+          values[*entry.get() as usize] = value;
         }
-      }
-      RuntimeMode::Map => {
-        self.map.insert(runtime, value);
+        hash_map::Entry::Vacant(entry) => {
+          let slot = values.len() as u32;
+          values.push(value);
+          entry.insert(slot);
+        }
       }
     }
   }
 
   pub fn values(&self) -> RuntimeSpecMapValues<'_, T> {
-    match self.mode {
-      RuntimeMode::Empty => RuntimeSpecMapValues::Empty,
-      RuntimeMode::SingleEntry => RuntimeSpecMapValues::SingleEntry(self.single_value.iter()),
-      RuntimeMode::Map => RuntimeSpecMapValues::Map(self.map.values()),
+    match self {
+      RuntimeSpecMap::Empty => RuntimeSpecMapValues::Empty,
+      RuntimeSpecMap::SingleEntry { value, .. } => {
+        RuntimeSpecMapValues::SingleEntry(std::iter::once(value))
+      }
+      RuntimeSpecMap::Map { values, .. } => RuntimeSpecMapValues::Map(values.iter()),
+    }
+  }
+
+  pub fn iter(&self) -> RuntimeSpecMapIter<'_, T> {
+    match self {
+      RuntimeSpecMap::Empty => RuntimeSpecMapIter::Empty,
+      RuntimeSpecMap::SingleEntry { runtime, value } => {
+        RuntimeSpecMapIter::SingleEntry(Some((runtime, value)).into_iter())
+      }
+      RuntimeSpecMap::Map { index, values } => RuntimeSpecMapIter::Map {
+        index: index.iter(),
+        values,
+      },
     }
   }
 }
 
 pub enum RuntimeSpecMapValues<'a, T> {
   Empty,
-  SingleEntry(std::option::Iter<'a, T>),
-  Map(hash_map::Values<'a, RuntimeSpec, T>),
+  SingleEntry(std::iter::Once<&'a T>),
+  Map(std::slice::Iter<'a, T>),
 }
 
 impl<'a, T> Iterator for RuntimeSpecMapValues<'a, T> {
@@ -1210,6 +1408,37 @@ impl<'a, T> Iterator for RuntimeSpecMapValues<'a, T> {
       RuntimeSpecMapValues::Empty => (0, Some(0)),
       RuntimeSpecMapValues::SingleEntry(i) => i.size_hint(),
       RuntimeSpecMapValues::Map(i) => i.size_hint(),
+    }
+  }
+}
+
+pub enum RuntimeSpecMapIter<'a, T> {
+  Empty,
+  SingleEntry(std::option::IntoIter<(&'a RuntimeSpec, &'a T)>),
+  Map {
+    index: hash_map::Iter<'a, RuntimeSpec, u32>,
+    values: &'a [T],
+  },
+}
+
+impl<'a, T> Iterator for RuntimeSpecMapIter<'a, T> {
+  type Item = (&'a RuntimeSpec, &'a T);
+
+  fn next(&mut self) -> Option<Self::Item> {
+    match self {
+      RuntimeSpecMapIter::Empty => None,
+      RuntimeSpecMapIter::SingleEntry(i) => i.next(),
+      RuntimeSpecMapIter::Map { index, values } => index
+        .next()
+        .map(|(runtime, &slot)| (runtime, &values[slot as usize])),
+    }
+  }
+
+  fn size_hint(&self) -> (usize, Option<usize>) {
+    match self {
+      RuntimeSpecMapIter::Empty => (0, Some(0)),
+      RuntimeSpecMapIter::SingleEntry(i) => i.size_hint(),
+      RuntimeSpecMapIter::Map { index, .. } => index.size_hint(),
     }
   }
 }

@@ -758,18 +758,30 @@ fn subtract_runtime(a: Option<&RuntimeSpec>, b: Option<&RuntimeSpec>) -> Option<
 /// Calls `f` for every runtime of `runtime`, or once with `None` when the
 /// runtime is absent.
 ///
-/// Runtimes are visited in name order, so callers that feed the result into a
-/// hasher get the same result in every process; `_deterministic_order` is kept
-/// for call-site compatibility and makes no difference.
-pub fn for_each_runtime<F>(runtime: Option<&RuntimeSpec>, mut f: F, _deterministic_order: bool)
+/// When `deterministic_order` is set, runtimes are visited in name order so
+/// callers that feed the result into a hasher get the same result in every
+/// process. Otherwise they are visited in interned-id order without resolving
+/// or sorting names.
+pub fn for_each_runtime<F>(runtime: Option<&RuntimeSpec>, mut f: F, deterministic_order: bool)
 where
   F: FnMut(Option<RuntimeNameId>),
 {
   match runtime {
     None => f(None),
-    Some(runtime) => {
-      for id in runtime.sorted_ids() {
+    Some(runtime) if runtime.len() <= 1 => {
+      for id in runtime.ids() {
         f(Some(id));
+      }
+    }
+    Some(runtime) => {
+      if deterministic_order {
+        for id in runtime.sorted_ids() {
+          f(Some(id));
+        }
+      } else {
+        for id in runtime.ids() {
+          f(Some(id));
+        }
       }
     }
   }

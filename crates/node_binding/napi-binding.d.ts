@@ -496,7 +496,7 @@ export interface BuiltinPlugin {
   canInherentFromParent?: boolean
 }
 
-export declare enum BuiltinPluginName {
+export declare const enum BuiltinPluginName {
   DefinePlugin = 'DefinePlugin',
   ProvidePlugin = 'ProvidePlugin',
   BannerPlugin = 'BannerPlugin',
@@ -615,7 +615,7 @@ export interface ContextInfo {
   issuerLayer?: string
 }
 
-export declare enum EnforceExtension {
+export declare const enum EnforceExtension {
   Auto = 0,
   Enabled = 1,
   Disabled = 2,
@@ -805,7 +805,7 @@ export interface JsDevtoolEntry {
   use: string | false
 }
 
-export declare enum JsDevtoolType {
+export declare const enum JsDevtoolType {
   JavaScript = 'javascript',
   Css = 'css',
   All = 'all',
@@ -1022,7 +1022,7 @@ export interface JsLoaderRunState {
   loaderIndex: number
 }
 
-export declare enum JsLoaderState {
+export declare const enum JsLoaderState {
   Pitching = 'Pitching',
   Normal = 'Normal',
 }
@@ -1333,7 +1333,7 @@ export interface JsRspackDiagnostic {
   error: RspackError
 }
 
-export declare enum JsRspackSeverity {
+export declare const enum JsRspackSeverity {
   Error = 'Error',
   Warn = 'Warn',
 }
@@ -1718,7 +1718,7 @@ export declare function moduleGetUseSimpleSourceMap(module: Module): boolean
 export declare function moduleGetUseSourceMap(module: Module): boolean
 
 /** JavaScript class selected when wrapping a native module. */
-export declare enum ModuleKind {
+export declare const enum ModuleKind {
   Module = 0,
   Normal = 1,
   Concatenated = 2,
@@ -2017,7 +2017,7 @@ export declare function normalModuleGetUserRequest(module: Module): string
 export declare function normalModuleSetMatchResource(module: Module, value: string | undefined): void
 
 /** @internal */
-export declare enum OutputFileSystemKind {
+export declare const enum OutputFileSystemKind {
   Native = 'NativeFileSystem',
   Noop = 'NoopFileSystem',
 }
@@ -2714,7 +2714,7 @@ export interface RawIntegrityItem {
   integrity: string
 }
 
-export declare enum RawJavascriptParserCommonjsExports {
+export declare const enum RawJavascriptParserCommonjsExports {
   SkipInEsm = 'skipInEsm',
 }
 
@@ -3305,7 +3305,7 @@ export interface RawRuleSetCondition {
   func?: (value: string) => boolean
 }
 
-export declare enum RawRuleSetConditionType {
+export declare const enum RawRuleSetConditionType {
   string = 'string',
   regexp = 'regexp',
   logical = 'logical',
@@ -3443,7 +3443,7 @@ export interface RawSwcJsMinimizerRspackPluginOptions {
   minimizerOptions: RawSwcJsMinimizerOptions
 }
 
-export declare enum RawSyncModuleIdsPluginMode {
+export declare const enum RawSyncModuleIdsPluginMode {
   Read = 'read',
   Create = 'create',
   Merge = 'merge',
@@ -3493,7 +3493,7 @@ export interface RealDependencyLocation {
  */
 export declare function registerGlobalTrace(filter: string, layer:  "logger" | "perfetto" , output: string): void
 
-export declare enum RegisterJsTapKind {
+export declare const enum RegisterJsTapKind {
   CompilerThisCompilation = 0,
   CompilerCompilation = 1,
   CompilerMake = 2,

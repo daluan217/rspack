@@ -56,37 +56,42 @@ async fn create_module_hashes_pass_impl(compilation: &mut Compilation) -> Result
           // module has no runtime, skip
           continue;
         }
-        if module_runtimes.len() == 1 {
-          // single runtime
-          if !matches!(runtime_map.mode, RuntimeMode::SingleEntry)
-            || runtime_map
-              .single_runtime
-              .as_ref()
-              .expect("should have single runtime for single entry")
+        match (module_runtimes.len(), runtime_map) {
+          (
+            1,
+            RuntimeSpecMap::SingleEntry {
+              runtime: existing_runtime,
+              ..
+            },
+          ) => {
+            if existing_runtime
               != module_runtimes
                 .values()
                 .next()
                 .expect("should have at least one runtime")
-          {
-            modules.insert(*mi);
-          }
-        } else {
-          // multiple runtimes
-          if matches!(runtime_map.mode, RuntimeMode::SingleEntry) {
-            modules.insert(*mi);
-            continue;
-          }
-
-          if runtime_map.map.len() != module_runtimes.len() {
-            modules.insert(*mi);
-            continue;
-          }
-
-          for runtime in runtime_map.map.keys() {
-            if !module_runtimes.contains(runtime) {
+            {
               modules.insert(*mi);
-              break;
             }
+          }
+          (
+            len,
+            RuntimeSpecMap::Map {
+              index: runtime_map, ..
+            },
+          ) if len > 1 => {
+            if runtime_map.len() != module_runtimes.len() {
+              modules.insert(*mi);
+              continue;
+            }
+            for runtime in runtime_map.keys() {
+              if !module_runtimes.contains(runtime) {
+                modules.insert(*mi);
+                break;
+              }
+            }
+          }
+          _ => {
+            modules.insert(*mi);
           }
         }
       }
