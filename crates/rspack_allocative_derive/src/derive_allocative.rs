@@ -236,10 +236,7 @@ fn gen_reflected_enum(input: &DataEnum, visitor: &Ident) -> proc_macro2::TokenSt
   quote_spanned! { input.variants.span() => match self { #(#cases)* } }
 }
 
-fn gen_visit_body(
-  input: &DeriveInput,
-  visitor: &Ident,
-) -> syn::Result<proc_macro2::TokenStream> {
+fn gen_visit_body(input: &DeriveInput, visitor: &Ident) -> syn::Result<proc_macro2::TokenStream> {
   match &input.data {
     Data::Struct(s) => gen_visit_struct(s, visitor),
     Data::Union(_) => Err(syn::Error::new_spanned(input, "unions are not supported")),
@@ -247,10 +244,7 @@ fn gen_visit_body(
   }
 }
 
-fn gen_visit_enum(
-  input: &DataEnum,
-  visitor: &Ident,
-) -> syn::Result<proc_macro2::TokenStream> {
+fn gen_visit_enum(input: &DataEnum, visitor: &Ident) -> syn::Result<proc_macro2::TokenStream> {
   let cases = input
     .variants
     .iter()
@@ -368,10 +362,7 @@ fn fields_unnamed_names(fields: &FieldsUnnamed) -> syn::Result<Vec<Ident>> {
     .collect()
 }
 
-fn gen_visit_struct(
-  input: &DataStruct,
-  visitor: &Ident,
-) -> syn::Result<proc_macro2::TokenStream> {
+fn gen_visit_struct(input: &DataStruct, visitor: &Ident) -> syn::Result<proc_macro2::TokenStream> {
   match &input.fields {
     Fields::Named(named) => {
       let names = fields_named_names(named)?;

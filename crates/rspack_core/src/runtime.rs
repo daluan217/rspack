@@ -386,18 +386,14 @@ impl RuntimeNames {
     let named = self.named_ids(bits);
     match named.len() {
       0 => RuntimeKey::default(),
-      1 => {
-        let mut key = SmolStrBuilder::new();
-        push_display_name(&mut key, &named[0].0);
-        key.finish()
-      }
+      1 => named[0].0.clone(),
       _ => {
         let mut key = SmolStrBuilder::new();
         for (index, (name, _)) in named.iter().enumerate() {
           if index > 0 {
             key.push('_');
           }
-          push_display_name(&mut key, name);
+          key.push_str(name.as_str());
         }
         key.finish()
       }
@@ -405,18 +401,8 @@ impl RuntimeNames {
   }
 }
 
-/// Appends the display form of one runtime name to `key`: an empty name is
-/// encoded as `\0` so `{""}` cannot collide with the empty runtime set.
-fn push_display_name(key: &mut SmolStrBuilder, name: &str) {
-  if name.is_empty() {
-    key.push_str("\\0");
-  } else {
-    key.push_str(name);
-  }
-}
-
 #[cacheable(with = Custom)]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 #[cfg_attr(allocative, derive(rspack_allocative::Allocative))]
 pub struct RuntimeSpec {
   /// The runtime names the ids in `bits` belong to. Empty specs carry none
@@ -430,16 +416,11 @@ pub struct RuntimeSpec {
   /// [`RuntimeSpec::identity_key`].
   #[cfg_attr(allocative, allocative(skip))]
   key: OnceCell<RuntimeKey>,
-}
-
-impl Default for RuntimeSpec {
-  fn default() -> Self {
-    Self {
-      runtime_names: None,
-      bits: TinyBitSet::default(),
-      key: OnceCell::new(),
-    }
-  }
+  /// Lazily built unambiguous key, cached so per-module lookups over the same
+  /// chunk runtime do not re-sort its names. Always kept in sync with `bits`
+  /// by invalidating it on `extend`.
+  #[cfg_attr(allocative, allocative(skip))]
+  identity: OnceCell<SmolStr>,
 }
 
 impl std::fmt::Display for RuntimeSpec {
@@ -489,7 +470,7 @@ impl RspackHash for RuntimeSpec {
     // unambiguous for names with `_` or `\`, while ordinary names hash exactly
     // like they did before (`RuntimeSpec{key:<name>}`).
     state.write(b"RuntimeSpec{key:");
-    state.write(self.identity_key().as_str().as_bytes());
+    state.write(self.identity_key().as_bytes());
     state.write(b"}");
   }
 }
@@ -508,6 +489,57 @@ impl RuntimeSpec {
       bits.insert(runtime_names.intern(name).index());
     }
     Self::from_bits(runtime_names.clone(), bits)
+  }
+
+  /// Builds a spec from runtime names that are already interned, without
+  /// interning unknown names.
+  ///
+  /// Unknown names are skipped: they cannot occur in any recorded runtime
+  /// usage, so read-only queries that aggregate over the set observe the same
+  /// result as for an unknown id. Use [`RuntimeSpec::lookup_names`] when an
+  /// unknown name must make the whole lookup fail.
+  pub fn from_known_names<'a>(
+    runtime_names: &Arc<RuntimeNames>,
+    names: impl IntoIterator<Item = &'a str>,
+  ) -> Self {
+    let mut bits = TinyBitSet::default();
+    for name in names {
+      if let Some(id) = runtime_names.get(name) {
+        bits.insert(id.index());
+      }
+    }
+    Self::from_bits(runtime_names.clone(), bits)
+  }
+
+  /// Single-name variant of [`RuntimeSpec::from_known_names`].
+  pub fn from_known_name(runtime_names: &Arc<RuntimeNames>, name: &str) -> Self {
+    match runtime_names.get(name) {
+      Some(id) => Self::from_id(runtime_names, id),
+      None => Self::default(),
+    }
+  }
+
+  /// Looks up already interned runtime names without interning new ones,
+  /// returning `None` when any name is unknown.
+  ///
+  /// Use this for lookups keyed by the exact runtime set (module hashes,
+  /// code generation results); use [`RuntimeSpec::from_known_names`] for
+  /// read-only usage queries that aggregate over the set.
+  pub fn lookup_names<'a>(
+    runtime_names: &Arc<RuntimeNames>,
+    names: impl IntoIterator<Item = &'a str>,
+  ) -> Option<Self> {
+    let mut bits = TinyBitSet::default();
+    for name in names {
+      bits.insert(runtime_names.get(name)?.index());
+    }
+    Some(Self::from_bits(runtime_names.clone(), bits))
+  }
+
+  /// Single-name variant of [`RuntimeSpec::lookup_names`].
+  pub fn lookup_name(runtime_names: &Arc<RuntimeNames>, name: &str) -> Option<Self> {
+    let id = runtime_names.get(name)?;
+    Some(Self::from_id(runtime_names, id))
   }
 
   pub fn from_id(runtime_names: &Arc<RuntimeNames>, id: RuntimeNameId) -> Self {
@@ -533,6 +565,7 @@ impl RuntimeSpec {
       runtime_names,
       bits,
       key: OnceCell::new(),
+      identity: OnceCell::new(),
     }
   }
 
@@ -542,6 +575,7 @@ impl RuntimeSpec {
       runtime_names,
       bits,
       key: OnceCell::new(),
+      identity: OnceCell::new(),
     }
   }
 
@@ -569,18 +603,21 @@ impl RuntimeSpec {
           // The spec was interned by another compiler with its own name table:
           // re-intern its names into the target table instead of merging bit
           // positions that mean different names.
-          let Some(other) = runtime.runtime_names.as_deref() else {
-            continue;
-          };
-          for id in runtime.ids() {
-            let name = other.name(id);
-            let target_id = target.intern(name.as_str());
-            bits.insert(target_id.index());
-          }
+          bits.union_assign(&Self::remapped_bits(target, runtime));
         }
       }
     }
     Self::from_optional_names(runtime_names, bits)
+  }
+
+  /// The names of `other`, interned into `target`, as a bitmap in `target`'s id
+  /// space.
+  fn remapped_bits(target: &Arc<RuntimeNames>, other: &Self) -> TinyBitSet {
+    let mut bits = TinyBitSet::default();
+    for name in other.iter() {
+      bits.insert(target.intern(name.as_str()).index());
+    }
+    bits
   }
 
   pub fn from_entry(
@@ -673,52 +710,104 @@ impl RuntimeSpec {
     if other.bits.is_empty() {
       return;
     }
-    self.assert_compatible(other);
-    if self.runtime_names.is_none() {
+    if self.bits.is_empty() {
       self.runtime_names = other.runtime_names.clone();
+      self.bits.union_assign(&other.bits);
+    } else if self.shares_name_table(other) {
+      self.bits.union_assign(&other.bits);
+    } else {
+      let target = self
+        .runtime_names
+        .as_ref()
+        .expect("a non-empty runtime spec has runtime names")
+        .clone();
+      self.bits.union_assign(&Self::remapped_bits(&target, other));
     }
-    let len = self.bits.len();
-    self.bits.union_assign(&other.bits);
-    if self.bits.len() != len {
-      self.key = OnceCell::new();
-    }
+    // Extending is rare compared to reading the cached keys; invalidating them
+    // unconditionally avoids scanning a heap bitmap just to detect a change.
+    self.key = OnceCell::new();
+    self.identity = OnceCell::new();
   }
 
   pub fn union(&self, other: &Self) -> Self {
-    self.assert_compatible(other);
+    if self.bits.is_empty() {
+      return other.clone();
+    }
+    if other.bits.is_empty() {
+      return self.clone();
+    }
     let runtime_names = self
       .runtime_names
       .clone()
-      .or_else(|| other.runtime_names.clone());
-    Self::from_optional_names(runtime_names, self.bits.union(&other.bits))
+      .expect("a non-empty runtime spec has runtime names");
+    let bits = if self.shares_name_table(other) {
+      self.bits.union(&other.bits)
+    } else {
+      self.bits.union(&Self::remapped_bits(&runtime_names, other))
+    };
+    Self::from_optional_names(Some(runtime_names), bits)
   }
 
-  fn assert_compatible(&self, other: &Self) {
-    debug_assert!(
-      match (&self.runtime_names, &other.runtime_names) {
-        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-        _ => true,
-      },
-      "cannot merge runtime specs from different compilers"
-    );
+  /// Whether both specs resolve their ids through the same name table. Specs
+  /// without a table are empty, so their bits are meaningful in any table.
+  fn shares_name_table(&self, other: &Self) -> bool {
+    match (&self.runtime_names, &other.runtime_names) {
+      (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+      _ => true,
+    }
   }
 
   pub fn intersect(&self, other: &Self) -> Self {
-    self.assert_compatible(other);
+    if self.bits.is_empty() || other.bits.is_empty() {
+      return Self::default();
+    }
     let runtime_names = self
       .runtime_names
       .clone()
-      .or_else(|| other.runtime_names.clone());
-    Self::from_optional_names(runtime_names, self.bits.intersect(&other.bits))
+      .expect("a non-empty runtime spec has runtime names");
+    let bits = if self.shares_name_table(other) {
+      self.bits.intersect(&other.bits)
+    } else {
+      let mut bits = TinyBitSet::default();
+      for name in self.iter() {
+        if other.contains(name.as_str()) {
+          let id = runtime_names
+            .get(name.as_str())
+            .expect("a runtime name of the spec is interned");
+          bits.insert(id.index());
+        }
+      }
+      bits
+    };
+    Self::from_optional_names(Some(runtime_names), bits)
   }
 
   pub fn difference(&self, other: &Self) -> Self {
-    self.assert_compatible(other);
+    if self.bits.is_empty() {
+      return Self::default();
+    }
+    if other.bits.is_empty() {
+      return self.clone();
+    }
     let runtime_names = self
       .runtime_names
       .clone()
-      .or_else(|| other.runtime_names.clone());
-    Self::from_optional_names(runtime_names, self.bits.difference(&other.bits))
+      .expect("a non-empty runtime spec has runtime names");
+    let bits = if self.shares_name_table(other) {
+      self.bits.difference(&other.bits)
+    } else {
+      let mut bits = TinyBitSet::default();
+      for name in self.iter() {
+        if !other.contains(name.as_str()) {
+          let id = runtime_names
+            .get(name.as_str())
+            .expect("a runtime name of the spec is interned");
+          bits.insert(id.index());
+        }
+      }
+      bits
+    };
+    Self::from_optional_names(Some(runtime_names), bits)
   }
 
   pub fn subtract(&self, other: &Self) -> Self {
@@ -726,7 +815,17 @@ impl RuntimeSpec {
   }
 
   pub fn is_subset(&self, other: &Self) -> bool {
-    self.bits.is_subset(&other.bits)
+    if self.bits.is_empty() {
+      return true;
+    }
+    if other.bits.is_empty() {
+      return false;
+    }
+    if self.shares_name_table(other) {
+      self.bits.is_subset(&other.bits)
+    } else {
+      self.iter().all(|name| other.contains(name.as_str()))
+    }
   }
 
   pub fn is_superset(&self, other: &Self) -> bool {
@@ -734,7 +833,14 @@ impl RuntimeSpec {
   }
 
   pub fn is_disjoint(&self, other: &Self) -> bool {
-    self.bits.is_disjoint(&other.bits)
+    if self.bits.is_empty() || other.bits.is_empty() {
+      return true;
+    }
+    if self.shares_name_table(other) {
+      self.bits.is_disjoint(&other.bits)
+    } else {
+      self.iter().all(|name| !other.contains(name.as_str()))
+    }
   }
 
   pub fn as_str(&self) -> &str {
@@ -748,26 +854,31 @@ impl RuntimeSpec {
   /// without `_` or `\` encode to the same string as `as_str`. Used wherever a
   /// string has to identify the runtime set: cache keys, runtime module
   /// identifiers and [`RspackHash`] for [`RuntimeSpec`].
-  pub fn identity_key(&self) -> SmolStr {
-    let mut key = SmolStrBuilder::new();
-    for (index, name) in self.iter().enumerate() {
-      if index > 0 {
-        key.push('_');
-      }
-      if name.is_empty() {
-        // An empty name needs its own encoding so `{""}` does not collide with
-        // the empty runtime set, whose key is the empty string.
-        key.push_str("\\0");
-        continue;
-      }
-      for c in name.chars() {
-        if c == '_' || c == '\\' {
-          key.push('\\');
+  pub fn identity_key(&self) -> &str {
+    self
+      .identity
+      .get_or_init(|| {
+        let mut key = SmolStrBuilder::new();
+        for (index, name) in self.iter().enumerate() {
+          if index > 0 {
+            key.push('_');
+          }
+          if name.is_empty() {
+            // An empty name needs its own encoding so `{""}` does not collide
+            // with the empty runtime set, whose key is the empty string.
+            key.push_str("\\0");
+            continue;
+          }
+          for c in name.chars() {
+            if c == '_' || c == '\\' {
+              key.push('\\');
+            }
+            key.push(c);
+          }
         }
-        key.push(c);
-      }
-    }
-    key.finish()
+        key.finish()
+      })
+      .as_str()
   }
 
   fn key(&self) -> &RuntimeKey {

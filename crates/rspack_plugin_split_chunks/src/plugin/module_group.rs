@@ -855,7 +855,7 @@ impl Combinator {
     // Only original chunks participate, even after earlier priorities split out new chunks.
     let single_runtime = chunk_index_map
       .keys()
-      .map(|chunk| get_runtime_key(chunk_by_ukey.expect_get(chunk).runtime()))
+      .map(|chunk| chunk_by_ukey.expect_get(chunk).runtime())
       .all_equal();
     let (grouped_by_exports, used_exports_chunks): (Vec<_>, Vec<_>) = all_modules
       .par_iter()

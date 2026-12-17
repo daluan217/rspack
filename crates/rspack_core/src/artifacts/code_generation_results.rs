@@ -10,6 +10,7 @@ use rspack_intern::{Atom, AtomSet};
 use rspack_sources::BoxSource;
 use rspack_util::ext::{AsAny, IntoAny};
 use rustc_hash::FxHashMap as HashMap;
+use smol_str::SmolStr;
 
 use crate::{
   ArchivedCodeGenerationDataConcatenationScopeOutput, ArtifactExt, AssetInfo, BindingCell,
@@ -535,5 +536,7 @@ pub struct CodeGenerationJob {
   pub hash: RspackHashDigest,
   pub runtime: RuntimeSpec,
   pub runtimes: Vec<RuntimeSpec>,
+  /// The identity keys of `runtimes`, computed once when the job is created.
+  pub runtime_keys: Vec<SmolStr>,
   pub scope: Option<ConcatenationScope>,
 }

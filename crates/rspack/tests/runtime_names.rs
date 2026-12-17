@@ -131,8 +131,13 @@ fn empty_name_and_empty_set_have_distinct_keys() {
   let empty_name = RuntimeSpec::from_name(&runtime_names, "");
 
   assert_ne!(empty_set, empty_name);
+  // The display key keeps the raw name: an empty runtime name is the empty
+  // string, as runtime ids and filenames expect.
   assert_eq!(empty_set.as_str(), "");
-  assert_eq!(empty_name.as_str(), "\\0");
+  assert_eq!(empty_name.as_str(), "");
+  // The unambiguous key still separates the empty set from `{""}`.
+  assert_eq!(empty_set.identity_key(), "");
+  assert_eq!(empty_name.identity_key(), "\\0");
   assert_ne!(empty_set.identity_key(), empty_name.identity_key());
   assert_ne!(hash(&empty_set), hash(&empty_name));
 
@@ -196,4 +201,60 @@ fn merges_keep_high_ids_and_foreign_name_tables() {
       .runtime_names()
       .is_some_and(|names| Arc::ptr_eq(names, &runtime_names))
   );
+}
+
+#[test]
+fn foreign_name_tables_compare_and_merge_by_name() {
+  let first = Arc::new(RuntimeNames::new());
+  let second = Arc::new(RuntimeNames::new());
+  let web = RuntimeSpec::from_name(&first, "web");
+  let worker = RuntimeSpec::from_name(&second, "worker");
+  let web_other = RuntimeSpec::from_name(&second, "web");
+
+  // Both names occupy bit 0 in their own table, but they are different sets.
+  assert!(!web.is_subset(&worker));
+  assert!(!worker.is_subset(&web));
+  assert!(web.is_disjoint(&worker));
+
+  // Names are compared across tables.
+  assert!(web.is_subset(&web_other));
+  assert!(!web.is_disjoint(&web_other));
+
+  let merged = web.union(&worker);
+  assert_eq!(merged.iter().collect::<Vec<_>>(), ["web", "worker"]);
+  assert!(
+    merged
+      .runtime_names()
+      .is_some_and(|names| Arc::ptr_eq(names, &first))
+  );
+  assert_eq!(web.intersect(&web_other), web);
+  assert_eq!(web.intersect(&worker), RuntimeSpec::default());
+  assert_eq!(web.difference(&web_other), RuntimeSpec::default());
+  assert_eq!(web.difference(&worker), web);
+
+  let mut extended = web;
+  extended.extend(&worker);
+  assert_eq!(extended, merged);
+  // The cached display key is invalidated by `extend`.
+  assert_eq!(merged.as_str(), "web_worker");
+  assert_eq!(extended.as_str(), "web_worker");
+}
+
+#[test]
+fn read_only_lookups_do_not_intern_unknown_names() {
+  let runtime_names = Arc::new(RuntimeNames::new());
+  let known = RuntimeSpec::from_names(&runtime_names, ["a"]);
+  let mut collection = runtime_names.clone().begin_collection();
+  collection.finish();
+
+  // Exact lookups report unknown names without inserting them.
+  assert!(RuntimeSpec::lookup_name(&runtime_names, "missing").is_none());
+  assert!(RuntimeSpec::lookup_names(&runtime_names, ["a", "missing"]).is_none());
+  assert_eq!(runtime_names.get("missing"), None);
+
+  // Usage queries skip unknown names: they can never match recorded usage.
+  let partial = RuntimeSpec::from_known_names(&runtime_names, ["a", "missing"]);
+  assert_eq!(partial, known);
+  assert!(RuntimeSpec::from_known_name(&runtime_names, "missing").is_empty());
+  assert_eq!(runtime_names.get("missing"), None);
 }

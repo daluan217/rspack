@@ -110,14 +110,25 @@ impl CodeGenerationResults {
   pub fn get(&self, module: ModuleObjectRef, runtime: JsRuntimeSpec) -> napi::Result<Reflector> {
     self.with_ref(|code_generation_results| {
       let runtime_names = code_generation_results.runtime_names();
-      let rt: Option<rspack_core::RuntimeSpec> = runtime.map(|val| match val {
-        Either::A(name) => runtime_names.map_or_default(|runtime_names| {
-          rspack_core::RuntimeSpec::from_name(runtime_names, &name)
-        }),
-        Either::B(names) => runtime_names.map_or_default(|runtime_names| {
-          rspack_core::RuntimeSpec::from_names(runtime_names, names.iter().map(String::as_str))
-        }),
-      });
+      let rt: Option<rspack_core::RuntimeSpec> = match (runtime, runtime_names) {
+        (Some(_), None) | (None, _) => None,
+        (Some(val), Some(runtime_names)) => {
+          let spec = match val {
+            Either::A(name) => rspack_core::RuntimeSpec::lookup_name(runtime_names, &name),
+            Either::B(names) => rspack_core::RuntimeSpec::lookup_names(
+              runtime_names,
+              names.iter().map(String::as_str),
+            ),
+          };
+          let Some(spec) = spec else {
+            return Err(napi::Error::from_reason(format!(
+              "Failed to find code generation result for {} with an unknown runtime",
+              module.identifier
+            )));
+          };
+          Some(spec)
+        }
+      };
 
       let code_generation_result = code_generation_results
         .try_get(&module.identifier, rt.as_ref())

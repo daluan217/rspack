@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use smol_str::SmolStr;
 
 use super::*;
 use crate::{
@@ -135,6 +136,7 @@ async fn code_generation_modules(
       hash: first_hash.clone(),
       runtime: first_runtime.clone(),
       runtimes: vec![first_runtime.clone()],
+      runtime_keys: vec![SmolStr::new(first_runtime.identity_key())],
       scope: if has_scope_taps {
         scope_hook.call(compilation, module).await?
       } else {
@@ -167,6 +169,7 @@ async fn code_generation_modules(
         .expect("should have cgm.hash in code generation");
       if let Some(job) = map.get_mut(hash) {
         job.runtimes.push(runtime.clone());
+        job.runtime_keys.push(SmolStr::new(runtime.identity_key()));
       } else {
         map.insert(
           hash.clone(),
@@ -175,6 +178,7 @@ async fn code_generation_modules(
             hash: hash.clone(),
             runtime: runtime.clone(),
             runtimes: vec![runtime.clone()],
+            runtime_keys: vec![SmolStr::new(runtime.identity_key())],
             scope,
           },
         );
@@ -240,11 +244,8 @@ async fn code_generation_modules(
         };
         let codegen_res: Result<CodeGenerationResult> = if let Some(cache) = cache {
           let etag = Etag::from(job.hash.encoded());
-          let items = MultiItemCache::new(job.runtimes.iter().map(|runtime| {
-            cache.get_item_cache(
-              &format!("{}|{}", job.module, runtime.identity_key()),
-              Some(etag.clone()),
-            )
+          let items = MultiItemCache::new(job.runtime_keys.iter().map(|key| {
+            cache.get_item_cache(&format!("{}|{}", job.module, key), Some(etag.clone()))
           }));
           if let Some(cached) = items.get::<CodeGenerationResult>() {
             cache.record_reuse();

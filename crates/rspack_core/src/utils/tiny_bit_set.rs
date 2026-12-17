@@ -1,24 +1,28 @@
 use fixedbitset::FixedBitSet;
 
-/// The number of bits that fit into [`TinyBitSet::Tiny`].
+/// The number of bits that fit into the inline `u64` representation.
 const TINY_BITS: usize = u64::BITS as usize;
 
 /// A small bitset that stores a handful of indices inline.
 ///
 /// Bits below 64 live in a `u64`, a single bit at index `>= 64` lives inline in
-/// [`TinyBitSet::Single`], and a [`FixedBitSet`] is only allocated once at least
-/// two bits are set and one of them is `>= 64`. The representation is
+/// the single-bit representation, and a [`FixedBitSet`] is only allocated once
+/// at least two bits are set and one of them is `>= 64`. The representation is
 /// canonical:
 ///
-/// * [`TinyBitSet::Tiny`] is used if and only if every set bit is below 64;
-/// * [`TinyBitSet::Single`] is used if and only if exactly one bit is set and it
-///   is `>= 64`;
-/// * [`TinyBitSet::Heap`] always has a set bit at index `>= 64` and at least two
-///   set bits, and its domain ends at its highest set bit.
+/// * the inline `u64` is used if and only if every set bit is below 64;
+/// * the single-bit representation is used if and only if exactly one bit is
+///   set and it is `>= 64`;
+/// * the heap representation always has a set bit at index `>= 64` and at least
+///   two set bits, and its domain ends at its highest set bit.
 ///
-/// Because of that, `Eq` and `Hash` only depend on the set contents.
+/// The representation is private so callers cannot construct non-canonical
+/// values, which `Eq` and `Hash` rely on.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum TinyBitSet {
+pub struct TinyBitSet(TinyBitSetRepr);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum TinyBitSetRepr {
   Tiny(u64),
   Single(u32),
   Heap(FixedBitSet),
@@ -26,7 +30,7 @@ pub enum TinyBitSet {
 
 impl Default for TinyBitSet {
   fn default() -> Self {
-    Self::Tiny(0)
+    Self(TinyBitSetRepr::Tiny(0))
   }
 }
 
@@ -34,7 +38,7 @@ impl Default for TinyBitSet {
 impl rspack_allocative::Allocative for TinyBitSet {
   fn visit<'a, 'b: 'a>(&self, visitor: &'a mut rspack_allocative::Visitor<'b>) {
     let mut visitor = visitor.enter_self_sized::<Self>();
-    if let Self::Heap(set) = self {
+    if let TinyBitSetRepr::Heap(set) = &self.0 {
       // Visit the bitset through its `Allocative` adapter so its buffer is
       // recorded as a separate heap allocation instead of inline bytes.
       visitor.visit_field(rspack_allocative::Key::new("heap"), set);
@@ -45,14 +49,14 @@ impl rspack_allocative::Allocative for TinyBitSet {
 
 impl TinyBitSet {
   pub fn insert(&mut self, index: usize) {
-    match self {
-      Self::Tiny(bits) if index < TINY_BITS => *bits |= 1u64 << index,
-      Self::Tiny(bits) if *bits == 0 && u32::try_from(index).is_ok() => {
+    match &mut self.0 {
+      TinyBitSetRepr::Tiny(bits) if index < TINY_BITS => *bits |= 1u64 << index,
+      TinyBitSetRepr::Tiny(bits) if *bits == 0 && u32::try_from(index).is_ok() => {
         // A single bit at index `>= 64` lives inline in `Single`, so skip
         // building and discarding a heap bitset for it.
-        *self = Self::Single(index as u32);
+        self.0 = TinyBitSetRepr::Single(index as u32);
       }
-      Self::Tiny(bits) => {
+      TinyBitSetRepr::Tiny(bits) => {
         let mut set = FixedBitSet::with_capacity(index + 1);
         let mut rest = *bits;
         while rest != 0 {
@@ -61,17 +65,17 @@ impl TinyBitSet {
           rest &= rest - 1;
         }
         set.insert(index);
-        *self = Self::from_heap(set);
+        self.0 = Self::from_heap(set).0;
       }
-      Self::Single(single) if *single as usize == index => {}
-      Self::Single(single) => {
+      TinyBitSetRepr::Single(single) if *single as usize == index => {}
+      TinyBitSetRepr::Single(single) => {
         let existing = *single as usize;
         let mut set = FixedBitSet::with_capacity(index.max(existing) + 1);
         set.insert(existing);
         set.insert(index);
-        *self = Self::Heap(set);
+        self.0 = TinyBitSetRepr::Heap(set);
       }
-      Self::Heap(set) => {
+      TinyBitSetRepr::Heap(set) => {
         if index >= set.len() {
           set.grow(index + 1);
         }
@@ -81,37 +85,37 @@ impl TinyBitSet {
   }
 
   pub fn contains(&self, index: usize) -> bool {
-    match self {
-      Self::Tiny(bits) => index < TINY_BITS && (bits >> index) & 1 == 1,
-      Self::Single(single) => *single as usize == index,
-      Self::Heap(set) => heap_contains(set, index),
+    match &self.0 {
+      TinyBitSetRepr::Tiny(bits) => index < TINY_BITS && (bits >> index) & 1 == 1,
+      TinyBitSetRepr::Single(single) => *single as usize == index,
+      TinyBitSetRepr::Heap(set) => heap_contains(set, index),
     }
   }
 
   /// The number of set bits.
   pub fn len(&self) -> usize {
-    match self {
-      Self::Tiny(bits) => bits.count_ones() as usize,
-      Self::Single(_) => 1,
-      Self::Heap(set) => set.count_ones(..),
+    match &self.0 {
+      TinyBitSetRepr::Tiny(bits) => bits.count_ones() as usize,
+      TinyBitSetRepr::Single(_) => 1,
+      TinyBitSetRepr::Heap(set) => set.count_ones(..),
     }
   }
 
   pub fn is_empty(&self) -> bool {
-    match self {
-      Self::Tiny(bits) => *bits == 0,
-      Self::Single(_) => false,
-      Self::Heap(set) => set.is_clear(),
+    match &self.0 {
+      TinyBitSetRepr::Tiny(bits) => *bits == 0,
+      TinyBitSetRepr::Single(_) => false,
+      TinyBitSetRepr::Heap(set) => set.is_clear(),
     }
   }
 
   /// Iterates the set bits in ascending order.
   pub fn iter(&self) -> TinyBitSetIter<'_> {
-    match self {
-      Self::Tiny(bits) => TinyBitSetIter::Tiny(*bits),
-      Self::Single(single) => TinyBitSetIter::Single(Some(*single)),
-      Self::Heap(set) => TinyBitSetIter::Heap(set.ones()),
-    }
+    TinyBitSetIter(match &self.0 {
+      TinyBitSetRepr::Tiny(bits) => TinyBitSetIterRepr::Tiny(*bits),
+      TinyBitSetRepr::Single(single) => TinyBitSetIterRepr::Single(Some(*single)),
+      TinyBitSetRepr::Heap(set) => TinyBitSetIterRepr::Heap(set.ones()),
+    })
   }
 
   pub fn union(&self, other: &Self) -> Self {
@@ -125,12 +129,12 @@ impl TinyBitSet {
   /// Unlike `union`, this does not clone a heap bitset of `self`, so repeated
   /// unions into the same set stay linear.
   pub fn union_assign(&mut self, other: &Self) {
-    match self {
-      Self::Heap(set) => {
-        match other {
-          Self::Tiny(bits) => Self::insert_tiny(set, *bits),
-          Self::Single(single) => Self::insert_bit(set, *single as usize),
-          Self::Heap(other_set) => {
+    match &mut self.0 {
+      TinyBitSetRepr::Heap(set) => {
+        match &other.0 {
+          TinyBitSetRepr::Tiny(bits) => Self::insert_tiny(set, *bits),
+          TinyBitSetRepr::Single(single) => Self::insert_bit(set, *single as usize),
+          TinyBitSetRepr::Heap(other_set) => {
             if other_set.len() > set.len() {
               set.grow(other_set.len());
             }
@@ -139,77 +143,81 @@ impl TinyBitSet {
         }
         return;
       }
-      Self::Tiny(bits) => {
-        if let Self::Tiny(other_bits) = other {
+      TinyBitSetRepr::Tiny(bits) => {
+        if let TinyBitSetRepr::Tiny(other_bits) = &other.0 {
           *bits |= *other_bits;
           return;
         }
       }
-      Self::Single(single) => {
-        if let Self::Single(other_single) = other {
+      TinyBitSetRepr::Single(single) => {
+        if let TinyBitSetRepr::Single(other_single) = &other.0 {
           if single != other_single {
             let mut set = FixedBitSet::with_capacity((*single).max(*other_single) as usize + 1);
             set.insert(*single as usize);
             set.insert(*other_single as usize);
-            *self = Self::Heap(set);
+            self.0 = TinyBitSetRepr::Heap(set);
           }
           return;
         }
       }
     }
-    // `self` is `Tiny` or `Single` here and `other` is neither `Tiny` for a
-    // `Tiny` self nor `Single` for a `Single` self.
-    *self = match (&*self, other) {
-      (Self::Tiny(tiny), Self::Single(single)) if *tiny == 0 => Self::Single(*single),
-      (Self::Tiny(tiny), Self::Single(single)) => {
+    // `self` is inline `u64` or `Single` here and `other` is neither inline
+    // `u64` for an inline `u64` self nor `Single` for a `Single` self.
+    let next = match (&self.0, &other.0) {
+      (TinyBitSetRepr::Tiny(tiny), TinyBitSetRepr::Single(single)) if *tiny == 0 => {
+        TinyBitSetRepr::Single(*single)
+      }
+      (TinyBitSetRepr::Tiny(tiny), TinyBitSetRepr::Single(single)) => {
         let mut set = FixedBitSet::with_capacity(*single as usize + 1);
         set.insert(*single as usize);
         Self::insert_tiny(&mut set, *tiny);
-        Self::Heap(set)
+        TinyBitSetRepr::Heap(set)
       }
-      (Self::Tiny(tiny), Self::Heap(set)) => {
+      (TinyBitSetRepr::Tiny(tiny), TinyBitSetRepr::Heap(set)) => {
         let mut set = set.clone();
         Self::insert_tiny(&mut set, *tiny);
-        Self::Heap(set)
+        TinyBitSetRepr::Heap(set)
       }
-      (Self::Single(single), Self::Tiny(tiny)) => {
+      (TinyBitSetRepr::Single(single), TinyBitSetRepr::Tiny(tiny)) => {
         if *tiny == 0 {
-          Self::Single(*single)
+          TinyBitSetRepr::Single(*single)
         } else {
           let mut set = FixedBitSet::with_capacity(*single as usize + 1);
           set.insert(*single as usize);
           Self::insert_tiny(&mut set, *tiny);
-          Self::Heap(set)
+          TinyBitSetRepr::Heap(set)
         }
       }
-      (Self::Single(single), Self::Heap(set)) => {
+      (TinyBitSetRepr::Single(single), TinyBitSetRepr::Heap(set)) => {
         let mut set = set.clone();
         Self::insert_bit(&mut set, *single as usize);
-        Self::Heap(set)
+        TinyBitSetRepr::Heap(set)
       }
       _ => unreachable!("handled above"),
     };
+    self.0 = next;
   }
 
   pub fn intersect(&self, other: &Self) -> Self {
-    match (self, other) {
-      (Self::Tiny(a), Self::Tiny(b)) => Self::Tiny(a & b),
-      (Self::Tiny(_), Self::Single(_)) | (Self::Single(_), Self::Tiny(_)) => Self::Tiny(0),
-      (Self::Single(a), Self::Single(b)) => {
+    use TinyBitSetRepr::{Heap, Single, Tiny};
+    let repr = match (&self.0, &other.0) {
+      (Tiny(a), Tiny(b)) => Tiny(a & b),
+      (Tiny(_), Single(_)) | (Single(_), Tiny(_)) => Tiny(0),
+      (Single(a), Single(b)) => {
         if a == b {
-          Self::Single(*a)
+          Single(*a)
         } else {
-          Self::Tiny(0)
+          Tiny(0)
         }
       }
-      (Self::Single(single), Self::Heap(set)) | (Self::Heap(set), Self::Single(single)) => {
+      (Single(single), Heap(set)) | (Heap(set), Single(single)) => {
         if heap_contains(set, *single as usize) {
-          Self::Single(*single)
+          Single(*single)
         } else {
-          Self::Tiny(0)
+          Tiny(0)
         }
       }
-      (Self::Tiny(tiny), Self::Heap(set)) | (Self::Heap(set), Self::Tiny(tiny)) => {
+      (Tiny(tiny), Heap(set)) | (Heap(set), Tiny(tiny)) => {
         let mut bits = 0u64;
         for bit in set.ones() {
           if bit >= TINY_BITS {
@@ -219,20 +227,22 @@ impl TinyBitSet {
             bits |= 1u64 << bit;
           }
         }
-        Self::Tiny(bits)
+        Tiny(bits)
       }
-      (Self::Heap(a), Self::Heap(b)) => {
+      (Heap(a), Heap(b)) => {
         let mut set = a.clone();
         set.intersect_with(b);
-        Self::from_heap(set)
+        return Self::from_heap(set);
       }
-    }
+    };
+    Self(repr)
   }
 
   pub fn difference(&self, other: &Self) -> Self {
-    match (self, other) {
-      (Self::Tiny(a), Self::Tiny(b)) => Self::Tiny(a & !b),
-      (Self::Tiny(tiny), Self::Heap(set)) => {
+    use TinyBitSetRepr::{Heap, Single, Tiny};
+    let repr = match (&self.0, &other.0) {
+      (Tiny(a), Tiny(b)) => Tiny(a & !b),
+      (Tiny(tiny), Heap(set)) => {
         let mut bits = *tiny;
         for bit in set.ones() {
           if bit >= TINY_BITS {
@@ -240,26 +250,26 @@ impl TinyBitSet {
           }
           bits &= !(1u64 << bit);
         }
-        Self::Tiny(bits)
+        Tiny(bits)
       }
       // A single bit at index `>= 64` is disjoint from `Tiny`.
-      (Self::Tiny(tiny), Self::Single(_)) => Self::Tiny(*tiny),
-      (Self::Single(single), Self::Tiny(_)) => Self::Single(*single),
-      (Self::Single(a), Self::Single(b)) => {
+      (Tiny(tiny), Single(_)) => Tiny(*tiny),
+      (Single(single), Tiny(_)) => Single(*single),
+      (Single(a), Single(b)) => {
         if a == b {
-          Self::Tiny(0)
+          Tiny(0)
         } else {
-          Self::Single(*a)
+          Single(*a)
         }
       }
-      (Self::Single(single), Self::Heap(set)) => {
+      (Single(single), Heap(set)) => {
         if heap_contains(set, *single as usize) {
-          Self::Tiny(0)
+          Tiny(0)
         } else {
-          Self::Single(*single)
+          Single(*single)
         }
       }
-      (Self::Heap(set), Self::Tiny(tiny)) => {
+      (Heap(set), Tiny(tiny)) => {
         let mut set = set.clone();
         let mut rest = *tiny;
         while rest != 0 {
@@ -269,27 +279,29 @@ impl TinyBitSet {
           }
           rest &= rest - 1;
         }
-        Self::from_heap(set)
+        return Self::from_heap(set);
       }
-      (Self::Heap(set), Self::Single(single)) => {
+      (Heap(set), Single(single)) => {
         let mut set = set.clone();
         if (*single as usize) < set.len() {
           set.set(*single as usize, false);
         }
-        Self::from_heap(set)
+        return Self::from_heap(set);
       }
-      (Self::Heap(a), Self::Heap(b)) => {
+      (Heap(a), Heap(b)) => {
         let mut set = a.clone();
         set.difference_with(b);
-        Self::from_heap(set)
+        return Self::from_heap(set);
       }
-    }
+    };
+    Self(repr)
   }
 
   pub fn is_subset(&self, other: &Self) -> bool {
-    match (self, other) {
-      (Self::Tiny(a), Self::Tiny(b)) => a & !b == 0,
-      (Self::Tiny(tiny), Self::Heap(set)) => {
+    use TinyBitSetRepr::{Heap, Single, Tiny};
+    match (&self.0, &other.0) {
+      (Tiny(a), Tiny(b)) => a & !b == 0,
+      (Tiny(tiny), Heap(set)) => {
         let mut bits = *tiny;
         for bit in set.ones() {
           if bit >= TINY_BITS {
@@ -300,13 +312,13 @@ impl TinyBitSet {
         bits == 0
       }
       // A single bit at index `>= 64` is never in a `Tiny` set.
-      (Self::Tiny(tiny), Self::Single(_)) => *tiny == 0,
-      (Self::Single(_), Self::Tiny(_)) => false,
-      (Self::Single(a), Self::Single(b)) => a == b,
-      (Self::Single(single), Self::Heap(set)) => heap_contains(set, *single as usize),
+      (Tiny(tiny), Single(_)) => *tiny == 0,
+      (Single(_), Tiny(_)) => false,
+      (Single(a), Single(b)) => a == b,
+      (Single(single), Heap(set)) => heap_contains(set, *single as usize),
       // A `Heap` set has a bit that cannot be in a `Single` or `Tiny` set.
-      (Self::Heap(_), Self::Tiny(_) | Self::Single(_)) => false,
-      (Self::Heap(a), Self::Heap(b)) => a.is_subset(b),
+      (Heap(_), Tiny(_) | Single(_)) => false,
+      (Heap(a), Heap(b)) => a.is_subset(b),
     }
   }
 
@@ -315,18 +327,19 @@ impl TinyBitSet {
   }
 
   pub fn is_disjoint(&self, other: &Self) -> bool {
-    match (self, other) {
-      (Self::Tiny(a), Self::Tiny(b)) => a & b == 0,
-      (Self::Tiny(_), Self::Single(_)) | (Self::Single(_), Self::Tiny(_)) => true,
-      (Self::Single(a), Self::Single(b)) => a != b,
-      (Self::Single(single), Self::Heap(set)) | (Self::Heap(set), Self::Single(single)) => {
+    use TinyBitSetRepr::{Heap, Single, Tiny};
+    match (&self.0, &other.0) {
+      (Tiny(a), Tiny(b)) => a & b == 0,
+      (Tiny(_), Single(_)) | (Single(_), Tiny(_)) => true,
+      (Single(a), Single(b)) => a != b,
+      (Single(single), Heap(set)) | (Heap(set), Single(single)) => {
         !heap_contains(set, *single as usize)
       }
-      (Self::Tiny(tiny), Self::Heap(set)) | (Self::Heap(set), Self::Tiny(tiny)) => set
+      (Tiny(tiny), Heap(set)) | (Heap(set), Tiny(tiny)) => set
         .ones()
         .take_while(|bit| *bit < TINY_BITS)
         .all(|bit| (tiny >> bit) & 1 == 0),
-      (Self::Heap(a), Self::Heap(b)) => a.is_disjoint(b),
+      (Heap(a), Heap(b)) => a.is_disjoint(b),
     }
   }
 
@@ -349,28 +362,28 @@ impl TinyBitSet {
   /// Restores the canonical representation after building a `FixedBitSet`.
   fn from_heap(set: FixedBitSet) -> Self {
     let Some(max) = set.maximum() else {
-      return Self::Tiny(0);
+      return Self(TinyBitSetRepr::Tiny(0));
     };
     if max < TINY_BITS {
       let mut bits = 0u64;
       for bit in set.ones() {
         bits |= 1u64 << bit;
       }
-      return Self::Tiny(bits);
+      return Self(TinyBitSetRepr::Tiny(bits));
     }
     if set.count_ones(..) == 1
       && let Ok(single) = u32::try_from(max)
     {
-      return Self::Single(single);
+      return Self(TinyBitSetRepr::Single(single));
     }
     if max + 1 == set.len() {
-      return Self::Heap(set);
+      return Self(TinyBitSetRepr::Heap(set));
     }
     let mut canonical = FixedBitSet::with_capacity(max + 1);
     for bit in set.ones() {
       canonical.insert(bit);
     }
-    Self::Heap(canonical)
+    Self(TinyBitSetRepr::Heap(canonical))
   }
 }
 
@@ -378,7 +391,9 @@ fn heap_contains(set: &FixedBitSet, index: usize) -> bool {
   index < set.len() && set.contains(index)
 }
 
-pub enum TinyBitSetIter<'a> {
+pub struct TinyBitSetIter<'a>(TinyBitSetIterRepr<'a>);
+
+enum TinyBitSetIterRepr<'a> {
   Tiny(u64),
   Single(Option<u32>),
   Heap(fixedbitset::Ones<'a>),
@@ -388,8 +403,8 @@ impl Iterator for TinyBitSetIter<'_> {
   type Item = usize;
 
   fn next(&mut self) -> Option<Self::Item> {
-    match self {
-      Self::Tiny(bits) => {
+    match &mut self.0 {
+      TinyBitSetIterRepr::Tiny(bits) => {
         if *bits == 0 {
           return None;
         }
@@ -397,8 +412,8 @@ impl Iterator for TinyBitSetIter<'_> {
         *bits &= *bits - 1;
         Some(bit)
       }
-      Self::Single(single) => single.take().map(|single| single as usize),
-      Self::Heap(ones) => ones.next(),
+      TinyBitSetIterRepr::Single(single) => single.take().map(|single| single as usize),
+      TinyBitSetIterRepr::Heap(ones) => ones.next(),
     }
   }
 }
